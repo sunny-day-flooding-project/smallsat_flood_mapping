@@ -15,6 +15,10 @@ overlap    Rank swept flood maps against observed-flooding shapefiles
            (``python -m capella_flood.overlap results/ --shapefiles a.shp b.shp``)
 sensitivity  Sensitivity-analysis figures of a scored sweep
            (``python -m capella_flood.sensitivity results/event1/overlap``)
+consensus  Agreement map of the top-ranked maps, ensemble scores, per-feature detection
+           (``python -m capella_flood.consensus results/event1/overlap --top 20``)
+diagnostics  Separability, detection limit, ranking stability and example maps (figures 7-10)
+           (``python -m capella_flood.diagnostics results/event1/overlap``)
 """
 
 __version__ = "0.3.0"  # package version

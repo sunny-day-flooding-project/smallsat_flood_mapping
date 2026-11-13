@@ -502,6 +502,62 @@ Figures are written to `<overlap folder>/figures/` as vector PDF and 300-dpi PNG
   common color-vision deficiencies. Magnitudes (score, k) use a single-hue light-to-dark
   blue ramp. Text and gridlines are neutral grays.
 
+
+### Agreement map of the best maps
+
+`capella_flood.consensus` combines the top *N* maps of a ranking. For every pixel it
+counts how many of them map it as flood:
+
+```bash
+python -m capella_flood.consensus results/sept2025_v5/overlap --top 20 -w 2.5
+python -m capella_flood.consensus results/sept2025_v5/overlap --top 10 --ranking Road_Flooding
+```
+
+| Output (in the overlap folder) | Content |
+|---|---|
+| `consensus_<ranking>_top<N>.tif` | Number of the N maps flagging each pixel (255 = masked), for GIS |
+| `consensus_<ranking>_top<N>.pdf/.png` | Whole scene and observation area. Agreement in five classes over the faded pre-flood backscatter (`mean_before.tif`), with permanent water and the observed features outlined |
+| `…_ensemble.csv` | The agreement map thresholded at "any", ¼, ½, ¾ and all of the N maps, scored like a single map, next to the best single map and the mean of the N maps |
+| `…_features.csv` | For each observed feature: its area, and how many of the N maps detect it |
+
+Pixels flagged by nearly all good settings are robust detections; pixels flagged by
+only a few depend on the exact parameters. If a thresholded agreement map scores better
+than the best single map, combining the good settings is more reliable than picking
+one. Features detected by none of the top maps show where the method reaches its
+limits, for example narrow roads under tree canopy or in radar shadow.
+
+
+### Diagnostic figures
+
+`capella_flood.diagnostics` adds four figures (7–10) that test the observations
+themselves rather than the parameters:
+
+```bash
+python -m capella_flood.diagnostics results/sept2025_v5/overlap -w 2.5
+python -m capella_flood.diagnostics results/sept2025_v5/overlap --ranking Road_Flooding --top 20 --weights 1 2.5 3
+```
+
+| Figure | Shows | Question it answers |
+|---|---|---|
+| `fig7_separability` | Distribution of the flood index (NDFI) inside each observation layer and on unobserved land, unsmoothed and after the focal mean of the best map (with its threshold), plus the AUC against the background for every swept radius | Is minor flooding separable from dry land in the SAR signal, and how much does smoothing help? |
+| `fig8_detection_vs_size` | Share of the top-N maps detecting each observed feature against its area, with a logistic fit and the area at 50 % detection (bootstrap 95 % interval) | What is the smallest flooded area the method can see? |
+| `fig9_ranking_stability` | The observed features resampled with replacement (1,000 times, within each layer) and all maps re-ranked: rank spread and win share of the ten best maps, and how often each parameter value wins | Does the chosen setting depend on which few observations happen to exist? |
+| `fig10_weight_examples` | The observation area as mapped by the best map for each false-alarm weight W | What does the weighting look like on the ground? |
+
+**Methods notes.**
+
+* The AUC is the probability that a pixel inside an observation has a more flood-like
+  index than a background pixel (0.5 = no separation, 1 = perfect; Hanley and McNeil
+  1982). It is unaffected by the min–max rescaling, so radii are comparable. Figure 7
+  needs the sweep's intermediate rasters (`outputs.write_intermediates: true`).
+* The size curve uses Firth's bias-reduced logistic regression (Firth 1993; Heinze and
+  Schemper 2002). It stays finite when small and large features separate perfectly,
+  which is common with few observations. The 95 % interval comes from 1,000 bootstrap
+  resamples of the features (Efron and Tibshirani 1993).
+* In the ranking bootstrap, hit rates are pooled over the resampled features' pixels,
+  and each map's false-alarm rate is kept fixed. The background is not resampled.
+* `--seed` makes the resampling reproducible (default 0).
+
 ## Replicating the paper, and differences from it
 
 To stay close to Hamidi et al. (2023), use `ndfi.mode: db_abs`, `focal_radius_m: 50`,
@@ -593,9 +649,18 @@ servers, and the tests fail if any code tries to reach the internet.
 * Cian, F., Marconcini, M., Ceccato, P. (2018). Normalized Difference Flood Index for
   rapid flood mapping: taking advantage of EO big data. *Remote Sens. Environ.* 209,
   712–730. doi:10.1016/j.rse.2018.03.006
+* Efron, B., Tibshirani, R. J. (1993). *An Introduction to the Bootstrap.* Chapman & Hall,
+  New York.
+* Firth, D. (1993). Bias reduction of maximum likelihood estimates. *Biometrika* 80(1),
+  27–38. doi:10.1093/biomet/80.1.27
 * Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H., Moradkhani, H. (2023). Fast
   flood extent monitoring with SAR change detection using Google Earth Engine. *IEEE
   Trans. Geosci. Remote Sens.* 61, 4201419. doi:10.1109/TGRS.2023.3240097
+* Hanley, J. A., McNeil, B. J. (1982). The meaning and use of the area under a receiver
+  operating characteristic (ROC) curve. *Radiology* 143(1), 29–36.
+  doi:10.1148/radiology.143.1.7063747
+* Heinze, G., Schemper, M. (2002). A solution to the problem of separation in logistic
+  regression. *Stat. Med.* 21(16), 2409–2419. doi:10.1002/sim.1047
 * Karney, C. F. F. (2011). Transverse Mercator with an accuracy of a few nanometers.
   *J. Geod.* 85, 475–485. doi:10.1007/s00190-011-0445-3
 * Mladenova, I. E., Jackson, T. J., Bindlish, R., Hensley, S. (2013). Incidence angle
