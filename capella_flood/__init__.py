@@ -13,6 +13,8 @@ workflow   YAML-driven pipeline and parameter sweeps
 vector     Shapefile reading, reprojection and rasterization
 overlap    Rank swept flood maps against observed-flooding shapefiles
            (``python -m capella_flood.overlap results/ --shapefiles a.shp b.shp``)
+sensitivity  Sensitivity-analysis figures of a scored sweep
+           (``python -m capella_flood.sensitivity results/event1/overlap``)
 """
 
 __version__ = "0.3.0"  # package version

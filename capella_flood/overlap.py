@@ -48,27 +48,30 @@ Within the evaluation area, on pixels the map did not mask (code 255):
     slope or missing data, inside the scene). Low values mean the scores
     rest on few pixels.
 
-Isolated puddles (per map, all layers together)
------------------------------------------------
-A *puddle* is a connected patch of flood pixels (8-connected, as in the
-sweep) that touches neither an observed feature of any layer nor permanent
-water. Many puddles are the signature of speckle noise or of a threshold set
-too low; real flooding tends to be connected to the water it came from or to
-the places where it was reported. ``puddles`` is their number,
-``puddles_per_km2`` their density per km2 of evaluated land outside the
-observations, and ``puddle_area_pct`` the share of that land they cover.
+Weighting false alarms
+----------------------
+TSS weighs one point of hit rate against one point of false-alarm rate.
+``false_alarm_weight`` *W* ranks by ``score = hit_pct - W * false_alarm_pct``
+instead (*W* = 1 is TSS). It penalizes every flood pixel on unobserved land,
+speckle and large over-flooded areas alike, so it always prefers the cleaner
+of two maps with the same hit rate. *W* > 1 favours conservative maps.
 
-The ranking can use them in two ways (both off by default):
+``front_<ranking>.csv`` shows the whole trade-off without choosing *W*: the
+maps on the Pareto front of high hit rate vs low false-alarm rate (no other
+map has both a higher hit rate and a lower false-alarm rate), from the most
+conservative to the most liberal. Maps on the upper convex hull of that front
+are the only ones any *W* can select; ``weight_min`` / ``weight_max`` give the
+range of *W* for which each one ranks first.
 
-* ``max_puddles_per_km2``: maps above this density are left out;
-* ``puddle_weight`` *w*: maps are ranked by
-  ``score = <metric> - w * puddles_per_km2``, i.e. *w* points of the metric
-  per puddle per km2.
-
-Without choosing a weight, ``front_<ranking>.csv`` lists the trade-off: the
-maps on the Pareto front of "high metric, few puddles" (no other map has both
-a higher metric and fewer puddles), from the fewest puddles to the highest
-metric.
+Isolated puddles (information only)
+-----------------------------------
+A *puddle* is a connected patch of flood pixels (8-connected) that touches
+neither an observed feature of any layer nor permanent water: ``puddles``,
+``puddles_per_km2`` (per km2 of evaluated land outside the observations) and
+``puddle_area_pct``. They describe speckle noise but are **not used for
+ranking**: when a map floods large areas, the specks merge into regions that
+reach the water, so the count *falls* as the map gets worse. Any
+connectivity measure has this problem; the false-alarm rate does not.
 
 "Together" is the union of all layers (column prefix ``all_``) and, as an
 alternative that weights every layer equally whatever its area, the mean of
@@ -387,20 +390,51 @@ def rank(rows, column, top, tiebreak=None):
     return sorted(rows, key=key)[:top]
 
 
-def pareto_front(rows, column, cost="puddles_per_km2"):
-    """Rows not dominated in (high ``column``, low ``cost``), sorted by increasing cost.
+def pareto_front(rows, gain, cost):
+    """Rows not dominated in (high ``gain``, low ``cost``), sorted by increasing cost.
 
     A row is on the front when no other row has both a higher (or equal)
-    ``column`` and a lower (or equal) ``cost``, with at least one strictly
+    ``gain`` and a lower (or equal) ``cost``, with at least one strictly
     better. Rows with NaN in either value are left out.
     """
-    ok = [r for r in rows if not (np.isnan(r.get(column, np.nan)) or np.isnan(r.get(cost, np.nan)))]
+    ok = [r for r in rows if not (np.isnan(r.get(gain, np.nan)) or np.isnan(r.get(cost, np.nan)))]
     front, best = [], -np.inf
-    for r in sorted(ok, key=lambda r: (r[cost], -r[column], r["map"])):  # cheapest first, best first on ties
-        if r[column] > best:  # better than everything with fewer puddles
+    for r in sorted(ok, key=lambda r: (r[cost], -r[gain], r["map"])):  # cheapest first, best first on ties
+        if r[gain] > best:  # better than everything that costs less
             front.append(r)
-            best = r[column]
+            best = r[gain]
     return front
+
+
+def weight_ranges(front, gain, cost):
+    """Range of W for which each front row maximizes ``gain - W * cost``.
+
+    Only rows on the upper convex hull of the front can win for some W;
+    the others get ``(nan, nan)``.
+
+    Returns
+    -------
+    list of tuple of float
+        ``(weight_min, weight_max)`` per row of ``front`` (``inf`` for the
+        most conservative hull row).
+    """
+    pts = [(r[cost], r[gain]) for r in front]  # sorted by increasing cost and gain
+    hull = []  # indices on the upper hull
+    for i, (x, y) in enumerate(pts):
+        while len(hull) >= 2:  # drop the middle point if it lies on or below the chord
+            (x1, y1), (x2, y2) = pts[hull[-2]], pts[hull[-1]]
+            if (y2 - y1) * (x - x1) <= (y - y1) * (x2 - x1):
+                hull.pop()
+            else:
+                break
+        hull.append(i)
+    out = [(float("nan"), float("nan"))] * len(pts)
+    for j, i in enumerate(hull):
+        slope = lambda a, b: (pts[b][1] - pts[a][1]) / (pts[b][0] - pts[a][0])  # gain per unit cost
+        w_max = float("inf") if j == 0 else slope(hull[j - 1], i)  # above this, the previous row wins
+        w_min = 0.0 if j == len(hull) - 1 else slope(i, hull[j + 1])  # below this, the next row wins
+        out[i] = (w_min, w_max)
+    return out
 
 
 def _fmt(v):
@@ -434,7 +468,7 @@ def _write_csv(path, rows, columns):
 # --------------------------------------------------------------------------
 def compare(results, shapefiles, *, names=None, out_dir=None, top=20, rank_by="TSS", combine="union", area="bbox",
             buffer_m=100.0, point_buffer_m=10.0, feature_min_pct=0.0, shapefile_epsg=None, jobs=4,
-            puddle_weight=0.0, max_puddles_per_km2=None):
+            false_alarm_weight=1.0, include_unlisted=False):
     """Score every flood map against each shapefile and their union; write rankings.
 
     Parameters
@@ -467,11 +501,12 @@ def compare(results, shapefiles, *, names=None, out_dir=None, top=20, rank_by="T
         Override the CRS of every shapefile (when a ``.prj`` is missing).
     jobs : int, default 4
         Maps read in parallel.
-    puddle_weight : float, default 0
-        Rank by ``<metric> - puddle_weight * puddles_per_km2`` (0: metric
-        only).
-    max_puddles_per_km2 : float, optional
-        Leave maps with a higher isolated-puddle density out of the rankings.
+    false_alarm_weight : float, default 1
+        Rank by ``hit_pct - W * false_alarm_pct`` (1 = TSS); needs
+        ``rank_by="TSS"``.
+    include_unlisted : bool, default False
+        Also score maps that are missing from their folder's
+        ``sweep_results.csv`` (normally left-overs of an earlier run).
 
     Returns
     -------
@@ -484,6 +519,10 @@ def compare(results, shapefiles, *, names=None, out_dir=None, top=20, rank_by="T
         raise ValueError(f"rank_by must be one of {METRICS}")
     if combine not in COMBINES:
         raise ValueError(f"combine must be one of {COMBINES}")
+    if false_alarm_weight != 1 and rank_by != "TSS":
+        raise ValueError("false_alarm_weight modifies TSS; use it with rank_by='TSS'")
+    if false_alarm_weight < 0:
+        raise ValueError("false_alarm_weight must be >= 0")
     results = [str(r) for r in ([results] if isinstance(results, (str, Path)) else results)]
     if out_dir is None:  # default next to the sweep
         if len(results) != 1 or not Path(results[0]).is_dir():
@@ -514,6 +553,19 @@ def compare(results, shapefiles, *, names=None, out_dir=None, top=20, rank_by="T
         for r in results:
             if Path(r).is_dir():
                 tables[Path(r).name] = load_sweep_table(r)
+        unlisted = [(run, m) for run, m in maps
+                    if tables.get(run) and parse_tag(m) and workflow._tag(parse_tag(m)) not in tables[run]]
+        if unlisted:  # maps the current sweep_results.csv does not describe
+            LOG.warning("%d of %d maps are not in their folder's sweep_results.csv, so they come from an earlier run "
+                        "(possibly with other settings, or another meaning of the file-name tags), e.g. %s; %s",
+                        len(unlisted), len(maps), Path(unlisted[0][1]).name,
+                        "scoring them anyway (--include-unlisted)" if include_unlisted
+                        else "they are skipped (move them out of maps/, or pass --include-unlisted)")
+            if not include_unlisted:
+                skip = set(unlisted)
+                maps = [x for x in maps if x not in skip]
+                if not maps:
+                    raise ValueError("no maps left to score after skipping those missing from sweep_results.csv")
         observations, lock = {}, threading.Lock()  # grid key -> Observations
 
         def grid_obs(path):
@@ -575,60 +627,53 @@ def compare(results, shapefiles, *, names=None, out_dir=None, top=20, rank_by="T
         summary = dict(settings=dict(results=results, shapefiles=[ly.path for ly in layers], names=layer_names,
                                      top=top, rank_by=rank_by, combine=combine, area=area, buffer_m=buffer_m,
                                      point_buffer_m=point_buffer_m, feature_min_pct=feature_min_pct,
-                                     puddle_weight=puddle_weight, max_puddles_per_km2=max_puddles_per_km2),
+                                     false_alarm_weight=false_alarm_weight, include_unlisted=include_unlisted),
                        n_maps=len(rows), outputs={"overlap_all": str(full), "observations": str(out_dir / "observations.tif")},
                        rankings={})
-        dens = np.array([r["puddles_per_km2"] for r in rows], float)
-        LOG.info("isolated puddles per km2 of land across the maps: min %.3g, median %.3g, max %.3g%s",
-                 np.nanmin(dens), np.nanmedian(dens), np.nanmax(dens),
-                 "" if puddle_weight else " (set --puddle-weight or --max-puddles-per-km2 to use them in the ranking; "
-                                          "see front_*.csv for the trade-off)")
-        candidates = rows  # maps allowed in the rankings
-        if max_puddles_per_km2 is not None:
-            candidates = [r for r in rows if r["puddles_per_km2"] <= max_puddles_per_km2]
-            LOG.info("%d of %d maps have at most %g isolated puddles per km2 and are ranked", len(candidates),
-                     len(rows), max_puddles_per_km2)
-            if not candidates:
-                LOG.warning("no map meets --max-puddles-per-km2 %g; nothing to rank", max_puddles_per_km2)
-        if puddle_weight:
-            LOG.info("ranking score = %s - %g x puddles_per_km2", rank_by, puddle_weight)
+        if false_alarm_weight != 1:
+            LOG.info("ranking score = hit_pct - %g x false_alarm_pct (TSS when the weight is 1)", false_alarm_weight)
         show = ["hit_pct", "false_alarm_pct", "TSS", "precision", "features_hit_pct"]  # console columns
         p_all = "all" if combine == "union" else "mean"  # joint-ranking column prefix
         for prefix in layer_names + ["combined"]:
             p = p_all if prefix == "combined" else prefix  # column prefix of this ranking
+            hit, fa = f"{p}_hit_pct", f"{p}_false_alarm_pct"
             score_col = f"{p}_{rank_by}"  # what the ranking sorts by
-            if puddle_weight:  # penalized score
+            if false_alarm_weight != 1:  # weighted TSS
                 score_col = f"score_{prefix}"
                 for r in rows:
-                    r[score_col] = r[f"{p}_{rank_by}"] - puddle_weight * r["puddles_per_km2"]
-            cols = lead + [f"{p}_{c}" for c in show] + ["puddles_per_km2"] + [score_col] * bool(puddle_weight)
+                    r[score_col] = r[hit] - false_alarm_weight * r[fa]
+            cols = lead + [f"{p}_{c}" for c in show] + [score_col] * (false_alarm_weight != 1) + ["puddles_per_km2"]
             if prefix == "combined":  # how each layer fares under the joint choice
                 cols += [f"{n}_{c}" for n in layer_names for c in dict.fromkeys(("hit_pct", rank_by))]
                 title = (f"top {top} for all layers together "
                          f"({'union' if p == 'all' else 'mean of the layers'}) by {rank_by}")
             else:
                 title = f"top {top} for {prefix} by {rank_by}"
-            best = rank(candidates, score_col, top, f"{p}_false_alarm_pct")  # the ranking
+            if false_alarm_weight != 1:
+                title += f" with false alarms weighted x{false_alarm_weight:g}"
+            best = rank(rows, score_col, top, fa)  # the ranking
             out_cols = ["map_file"] + cols + [f"{p}_{c}" for c in ("IoU", "F1", "coverage_pct") if f"{p}_{c}" in all_cols] + ["map"]
             path = out_dir / f"top_{prefix}.csv"
             _write_csv(path, best, out_cols)
             summary["outputs"][f"top_{prefix}"] = str(path)
             summary["rankings"][prefix] = [{c: r.get(c) for c in out_cols} for r in best]
             fixed = {c for c in params if len({r.get(c) for r in rows}) == 1}  # not swept: hide on the console
-            _log_table(title + (f" - {puddle_weight:g} x puddles_per_km2" if puddle_weight else ""), best,
-                       [c for c in cols if c not in fixed | {"run", "scene_flood_area_m2"}] + ["map_file"], strip=f"{p}_")
-            front = pareto_front(rows, f"{p}_{rank_by}")  # trade-off without a weight
-            front_cols = ["map_file"] + lead + ["puddles", "puddles_per_km2", "puddle_area_pct", f"{p}_{rank_by}",
-                                 f"{p}_hit_pct", f"{p}_false_alarm_pct", "map"]
+            _log_table(title, best, [c for c in cols if c not in fixed | {"run", "scene_flood_area_m2"}] + ["map_file"],
+                       strip=f"{p}_")
+            front = pareto_front(rows, hit, fa)  # hit vs false-alarm trade-off
+            for r, (w0, w1) in zip(front, weight_ranges(front, hit, fa)):
+                r["weight_min"], r["weight_max"] = w0, w1
+            front_cols = ["map_file"] + lead + [hit, fa, f"{p}_TSS", "weight_min", "weight_max",
+                                                "puddles_per_km2", "map"]
             fpath = out_dir / f"front_{prefix}.csv"
             _write_csv(fpath, front, list(dict.fromkeys(front_cols)))
             summary["outputs"][f"front_{prefix}"] = str(fpath)
-            LOG.info("trade-off for %s: %d map(s) on the front of %s vs isolated puddles, from %s %.3g at %.3g "
-                     "puddles/km2 to %s %.3g at %.3g puddles/km2", prefix, len(front), rank_by,
-                     rank_by, front[0][f"{p}_{rank_by}"] if front else float("nan"),
-                     front[0]["puddles_per_km2"] if front else float("nan"),
-                     rank_by, front[-1][f"{p}_{rank_by}"] if front else float("nan"),
-                     front[-1]["puddles_per_km2"] if front else float("nan"))
+            hull = [r for r in front if not np.isnan(r["weight_min"])]
+            LOG.info("trade-off for %s: %d map(s) on the hit / false-alarm front, %d selectable by some weight W "
+                     "(front_%s.csv); W = 1 (TSS) picks %s", prefix, len(front), len(hull), prefix,
+                     next((r["map_file"] for r in hull if r["weight_min"] <= 1 <= r["weight_max"]), "none"))
+            for r in rows:  # per-ranking helper columns must not leak into the next ranking
+                r.pop("weight_min", None), r.pop("weight_max", None)
         summary["runtime_s"] = round(time.time() - t0, 1)
         (out_dir / "overlap_summary.json").write_text(json.dumps(summary, indent=2, default=str))
         for name, path in summary["outputs"].items():
@@ -663,10 +708,10 @@ def main(argv=None):
     ap.add_argument("--feature-min-pct", type=float, default=0.0,
                     help="a feature is 'hit' when more than this %% of it is flood (default 0: any pixel)")
     ap.add_argument("--shapefile-epsg", type=int, help="CRS of the shapefiles when a .prj is missing")
-    ap.add_argument("--puddle-weight", type=float, default=0.0,
-                    help="rank by metric - W x isolated puddles per km2 of land (default 0: off)")
-    ap.add_argument("--max-puddles-per-km2", type=float,
-                    help="leave out maps with more isolated puddles per km2 of land than this")
+    ap.add_argument("-w", "--false-alarm-weight", type=float, default=1.0,
+                    help="rank by hit_pct - W x false_alarm_pct (default 1 = TSS; >1 favours cleaner maps)")
+    ap.add_argument("--include-unlisted", action="store_true",
+                    help="also score maps missing from sweep_results.csv (left-overs of an earlier run)")
     ap.add_argument("-o", "--out", help="output folder (default <results>/overlap)")
     ap.add_argument("-j", "--jobs", type=int, default=4, help="maps read in parallel (default 4)")
     ap.add_argument("-v", "--verbose", action="store_true", help="debug logging")
@@ -677,7 +722,7 @@ def main(argv=None):
     compare(a.results, a.shapefiles, names=a.names, out_dir=a.out, top=a.top, rank_by=a.rank_by, combine=a.combine,
             area=a.area, buffer_m=a.buffer_m, point_buffer_m=a.point_buffer_m, feature_min_pct=a.feature_min_pct,
             shapefile_epsg=a.shapefile_epsg, jobs=a.jobs,
-            puddle_weight=a.puddle_weight, max_puddles_per_km2=a.max_puddles_per_km2)
+            false_alarm_weight=a.false_alarm_weight, include_unlisted=a.include_unlisted)
     return 0
 
 

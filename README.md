@@ -29,10 +29,11 @@ published method:
 4. [Configuration](#configuration)
 5. [Outputs of a run](#outputs-of-a-run)
 6. [Ranking maps against observed flooding](#ranking-maps-against-observed-flooding)
-7. [Replicating the paper, and differences from it](#replicating-the-paper-and-differences-from-it)
-8. [Practical notes for Capella data](#practical-notes-for-capella-data)
-9. [Testing and validation status](#testing-and-validation-status)
-10. [References](#references)
+7. [Sensitivity figures](#sensitivity-figures)
+8. [Replicating the paper, and differences from it](#replicating-the-paper-and-differences-from-it)
+9. [Practical notes for Capella data](#practical-notes-for-capella-data)
+10. [Testing and validation status](#testing-and-validation-status)
+11. [References](#references)
 
 ---
 
@@ -359,48 +360,50 @@ that assumption.
 `--combine union` (default) or `--combine mean` selects which one ranks the combined
 table.
 
-### Penalizing isolated puddles
+### Balancing hit rate against false alarms
 
-Maximizing overlap alone can reward maps that simply flag more land: a lower
-threshold finds more of the observed flooding, while the scattered specks it adds
-barely raise the false-alarm rate, because each is tiny compared with the background.
-Those specks have a recognizable signature, though. They are **isolated**, whereas real
-flooding is usually connected to the water it came from or to the places where it was
-reported.
+TSS values one point of hit rate as much as one point of false-alarm rate. When a
+lower threshold finds more of the observed flooding faster than it flags extra land,
+TSS rewards it, even if the map looks noisy. `--false-alarm-weight W` (`-w`) ranks by
 
-For every map, the command counts **puddles**: connected flood patches (8-connected, as
-in the sweep) that touch neither an observed feature of any shapefile nor permanent
-water.
+```
+score = hit_pct − W × false_alarm_pct          (W = 1 is TSS)
+```
 
-| Column | Meaning |
-|---|---|
-| `puddles` | Number of isolated patches in the evaluation area |
-| `puddles_per_km2` | Their density per km² of evaluated land outside the observations |
-| `puddle_area_pct` | Share of that land they cover |
+so with `W = 2` a point of false alarm has to buy two points of hit rate. The penalty
+grows with every flood pixel on unobserved land, whether it sits in a speck or in a
+large over-flooded area. A cleaner map therefore always beats a noisier one with the
+same hit rate.
 
-Puddles can enter the ranking in three ways:
-
-1. **Look at the trade-off first** (always written, no setting needed).
-   `front_<layer>.csv` and `front_combined.csv` list the maps on the Pareto front of
-   "high score, few puddles": no other map has both a higher score and fewer puddles.
-   The list runs from the cleanest map to the highest-scoring one. A long, flat stretch
-   at the end means extra overlap is being bought with many more puddles.
-2. **Set a limit:** `--max-puddles-per-km2 X` leaves out maps above that density, then
-   ranks the rest as usual.
-3. **Set a weight:** `--puddle-weight W` ranks by `score = TSS − W × puddles_per_km2`,
-   so each puddle per km² costs `W` points of the metric (for example `0.1`: 10 puddles
-   per km² cost 1 point of TSS). The log prints the range of puddle densities across
-   the sweep to help choose `W`, and the tables gain a `score_<ranking>` column.
+**Choosing W from the trade-off.** `front_<layer>.csv` and `front_combined.csv` list the
+maps on the Pareto front of hit rate against false-alarm rate. No map outside the front
+has both a higher hit rate and a lower false-alarm rate. The list runs from the most
+conservative map to the most liberal. Only the maps on the front's upper convex hull can
+win for some weight. For those, `weight_min` and `weight_max` give the range of W for
+which they rank first. The others have `nan`. Reading the hull from the top, a sudden
+drop in hit rate marks the W beyond which the ranking jumps to timid maps; the map just
+before that drop is usually a good compromise.
 
 ```bash
 python -m capella_flood.overlap results/sept2025_v5 \
     --shapefiles data/road_flooding data/yard_flooding --top 20 \
-    --puddle-weight 0.1            # or: --max-puddles-per-km2 50
+    --false-alarm-weight 2.5
 ```
 
-The puddle count is computed once per map, for all shapefiles together, so it
-penalizes the per-shapefile and combined rankings alike. Patches cut by the edge of
-the evaluation area are counted as they appear inside it.
+**Isolated puddles (information only).** `overlap_all.csv` and the tables also report
+`puddles`, `puddles_per_km2` and `puddle_area_pct`. A puddle is a connected flood patch
+(8-connected) that touches neither an observed feature nor permanent water. These
+columns describe speckle, but they are deliberately **not used for ranking**. When a
+map floods large areas, its specks merge into regions that reach the water or the
+observations, so the puddle count *falls* as the map gets worse. A map that floods
+everything has no puddles at all. Every connectivity-based measure behaves this way; the
+false-alarm rate does not.
+
+**Left-over maps.** Maps in `maps/` that the folder's `sweep_results.csv` does not list
+are skipped with a warning. They come from an earlier run into the same folder, possibly
+with different settings or a different meaning of the file-name tags: before version
+0.3, `_w<n>` meant JRC water months, not a buffer in metres. Move them out of `maps/`,
+or pass `--include-unlisted` to score them anyway.
 
 ### Evaluation area
 
@@ -427,8 +430,8 @@ same area is used for every shapefile, so their scores are comparable.
 | `--point-buffer-m` | 10 | Disc radius for point features |
 | `--shapefile-epsg` | from `.prj` | CRS override |
 | `-o`, `--out` | `<results>/overlap` | Output folder |
-| `--puddle-weight` | 0 (off) | Rank by metric − W × puddles per km² |
-| `--max-puddles-per-km2` | none | Leave out maps with more isolated puddles per km² |
+| `-w`, `--false-alarm-weight` | 1 (TSS) | Rank by hit_pct − W × false_alarm_pct |
+| `--include-unlisted` | off | Also score maps missing from `sweep_results.csv` |
 | `-j`, `--jobs` | 4 | Maps read in parallel |
 
 Ties are broken by the lower false-alarm rate, then by file name. The same function is
@@ -447,7 +450,7 @@ summary["rankings"]["Road_Flooding"][0]          # best combination for road flo
 |---|---|
 | `top_<layer>.csv` | Top *N* combinations for each shapefile. Every CSV starts with `map_file`, the map's file name in `maps/`, and ends with its full path (`map`) |
 | `top_combined.csv` | Top *N* for all shapefiles together, with each layer's hit rate and score |
-| `front_<layer>.csv`, `front_combined.csv` | The trade-off between score and isolated puddles (Pareto front), fewest puddles first |
+| `front_<layer>.csv`, `front_combined.csv` | The hit / false-alarm trade-off (Pareto front), most conservative first, with the range of `--false-alarm-weight` for which each map ranks first |
 | `overlap_all.csv` | Every map with every metric, per layer, union (`all_`) and mean (`mean_`), plus the puddle columns |
 | `observations.tif` | The burned features on the map grid: 0 outside the evaluation area, 1 background, 2, 3, … one value per layer. Overlay it on the maps in a GIS to check the placement |
 | `overlap_summary.json` | Settings, output paths and the rankings |
@@ -457,6 +460,47 @@ The tables also include each map's NDFI threshold and its flood area over the wh
 scene, taken from `sweep_results.csv`.
 
 ---
+
+
+## Sensitivity figures
+
+`capella_flood.sensitivity` turns a scored sweep into figures for a sensitivity analysis
+or a supplementary figure, with the data behind each one as CSV. It reads the overlap
+step's `overlap_all.csv`:
+
+```bash
+python -m capella_flood.sensitivity results/sept2025_v5/overlap            # TSS
+python -m capella_flood.sensitivity results/sept2025_v5/overlap -w 2.5     # hit − 2.5 × false alarm
+```
+
+Figures are written to `<overlap folder>/figures/` as vector PDF and 300-dpi PNG
+(`--formats` for others). It needs `matplotlib`.
+
+| Figure | Shows | Question it answers |
+|---|---|---|
+| `fig1_response_surfaces` | Score over focal radius r × threshold coefficient k, one panel per minimum area, one row per layer; the best cell is ringed | Where is the good region, and how flat is it? |
+| `fig2_profiles` | For each value of r, k and minimum area: the best map with that value fixed (its score, hit rate and false-alarm rate) | How much is lost if a parameter is set to a given value and the others are re-tuned? |
+| `fig3_variance_decomposition` | First-order and total sensitivity indices of each swept parameter | Which parameter controls the result, alone and through interactions? |
+| `fig4_tradeoff` | Hit rate against false-alarm rate for every map, colored by k, with the Pareto front and the maps chosen by false-alarm weights W = 1, 2, 3 | What does each weighting give up, and where on the trade-off does it sit? |
+| `fig5_weight_sensitivity` | The winning map's hit rate, false-alarm rate, TSS, r, k and minimum area as W increases | Over which range of W does a choice stay optimal, and when does it break? |
+| `fig6_layer_agreement` | Score for road flooding against score for yard flooding, for every map, colored by k | Do the same settings serve both kinds of observation? |
+
+**Methods notes.**
+
+* The sensitivity indices are the exact variance (ANOVA / Sobol') decomposition over
+  the full-factorial sweep. The first-order index is the share of the score's variance
+  explained by a parameter alone; the total index adds its interactions (Sobol' 2001;
+  Saltelli et al. 2008). The indices are relative to the swept ranges: a range that
+  includes implausible values inflates that parameter's share. The figure states the
+  ranges.
+* The profile plot shows the best map at each parameter value rather than a median
+  over the other parameters. A median would mostly reflect the extreme values of k and
+  hide the effect of r and the minimum area.
+* Rows of `overlap_all.csv` without a sweep threshold come from an earlier run and are
+  dropped with a warning.
+* Colors: the layers use three categorical colors that remain distinguishable with
+  common color-vision deficiencies. Magnitudes (score, k) use a single-hue light-to-dark
+  blue ramp. Text and gridlines are neutral grays.
 
 ## Replicating the paper, and differences from it
 
@@ -559,6 +603,11 @@ servers, and the tests fail if any code tries to reach the internet.
   1791–1804. doi:10.1109/TGRS.2012.2205264
 * Pekel, J.-F., Cottam, A., Gorelick, N., Belward, A. S. (2016). High-resolution mapping
   of global surface water and its long-term changes. *Nature* 540, 418–422.
+* Saltelli, A., Ratto, M., Andres, T., Campolongo, F., Cariboni, J., Gatelli, D., Saisana,
+  M., Tarantola, S. (2008). *Global Sensitivity Analysis: The Primer.* Wiley, Chichester.
+* Sobol', I. M. (2001). Global sensitivity indices for nonlinear mathematical models and
+  their Monte Carlo estimates. *Math. Comput. Simul.* 55(1–3), 271–280.
+  doi:10.1016/S0378-4754(00)00270-6
 * U.S. Geological Survey (2019). National Hydrography Dataset Plus High Resolution
   (NHDPlus HR). https://www.usgs.gov/national-hydrography/nhdplus-high-resolution
 * Wessel, P., Smith, W. H. F. (1996). A global, self-consistent, hierarchical,

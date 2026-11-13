@@ -232,7 +232,7 @@ def test_puddle_definition():
 
 
 def _speckled_sweep(tmp_path):
-    """Roads + yards observations and two maps: clean but incomplete, complete but speckled."""
+    """Roads + yards observations and three maps: clean but incomplete, complete but speckled, everything flooded."""
     roads = write_shapefile(tmp_path / "Roads.shp", [[box(20, 20, 40, 30)], [box(60, 20, 80, 30)]])
     yards = write_shapefile(tmp_path / "Yards.shp", [[box(20, 100, 60, 140)]])
     clean = np.zeros(SHAPE, np.uint8)
@@ -242,29 +242,51 @@ def _speckled_sweep(tmp_path):
     for i in range(50):  # ...plus 50 isolated 2 x 2 specks on land
         r, c = 150 + 4 * (i // 10), 100 + 4 * (i % 10)
         speckled[r:r + 2, c:c + 2] = ndfi.FLOOD
+    flooded = np.full(SHAPE, ndfi.FLOOD, np.uint8)  # everything: no isolated puddles at all
     out = tmp_path / "run"
-    for k, data in ((1.0, clean), (2.0, speckled)):
+    for k, data in ((1.0, clean), (2.0, speckled), (0.0, flooded)):
         params = dict(focal_radius_m=5.0, max_slope_deg=5.0, water_buffer_m=0.0, k=k, min_area_m2=4.0)
         write_map(out / "maps" / f"flood_{workflow._tag(params)}.tif", data)
     return out, [str(roads), str(yards)]
 
 
-def test_puddle_weight_and_limit_change_the_ranking(tmp_path):
-    """Without a penalty the speckled map wins; a puddle weight or a density limit picks the clean one."""
+def test_false_alarm_weight_and_front_never_favour_over_flooding(tmp_path):
+    """The flood-everything map has no puddles but never wins; W trades the clean and the speckled map."""
     out, shps = _speckled_sweep(tmp_path)
-    plain = overlap.compare([str(out)], shps, area="scene", out_dir=tmp_path / "plain")
-    assert plain["rankings"]["combined"][0]["k"] == 2.0  # more area found, specks barely cost false alarms
-    row = plain["rankings"]["combined"][0]
-    assert row["puddles_per_km2"] == pytest.approx(50 / ((SHAPE[0] * SHAPE[1] - 2000) / 1e6))
-    weighted = overlap.compare([str(out)], shps, area="scene", out_dir=tmp_path / "w", puddle_weight=0.01)
-    assert weighted["rankings"]["combined"][0]["k"] == 1.0
-    assert "score_combined" in weighted["rankings"]["combined"][0]
-    limited = overlap.compare([str(out)], shps, area="scene", out_dir=tmp_path / "lim", max_puddles_per_km2=10)
-    assert [r["k"] for r in limited["rankings"]["combined"]] == [1.0]  # the speckled map is left out
-    front = list(csv.DictReader(open(tmp_path / "plain" / "front_combined.csv")))
-    assert [float(r["k"]) for r in front] == [1.0, 2.0]  # both are optimal trade-offs, fewest puddles first
-    assert int(front[0]["puddles"]) == 0 and int(front[1]["puddles"]) == 50
-    assert "puddles_per_km2" in open(tmp_path / "plain" / "overlap_all.csv").readline()
+    s = overlap.compare([str(out)], shps, area="scene", out_dir=tmp_path / "w1")
+    table = {float(r["k"]): r for r in csv.DictReader(open(tmp_path / "w1" / "overlap_all.csv"))}
+    assert int(table[0.0]["puddles"]) == 0 and int(table[2.0]["puddles"]) == 50  # why puddles cannot rank
+    assert s["rankings"]["combined"][0]["k"] == 2.0  # TSS: 100 - 0.53 beats 90 - 0
+    assert s["rankings"]["combined"][-1]["k"] == 0.0  # flooding everything: TSS 0, last
+    front = list(csv.DictReader(open(tmp_path / "w1" / "front_combined.csv")))
+    assert [float(r["k"]) for r in front] == [1.0, 2.0]  # over-flooding is dominated: not on the front
+    fa_speckle = 100 * 200 / (SHAPE[0] * SHAPE[1] - 2000)  # 200 speck pixels on the land background
+    switch = 10 / fa_speckle  # W at which both score the same
+    assert float(front[0]["weight_min"]) == pytest.approx(switch) and front[0]["weight_max"] == "inf"
+    assert float(front[1]["weight_min"]) == 0 and float(front[1]["weight_max"]) == pytest.approx(switch)
+    strict = overlap.compare([str(out)], shps, area="scene", out_dir=tmp_path / "w30", false_alarm_weight=30)
+    assert strict["rankings"]["combined"][0]["k"] == 1.0 and "score_combined" in strict["rankings"]["combined"][0]
+    with pytest.raises(ValueError, match="rank_by='TSS'"):
+        overlap.compare([str(out)], shps, rank_by="F1", false_alarm_weight=2)
+
+
+def test_weight_ranges_skip_points_below_the_hull():
+    """A front point under the chord of its neighbours is never selected by any weight."""
+    pts = [(0, 0), (1, 50), (2, 55), (3, 90)]  # (55 at FA 2) lies below the line from (1, 50) to (3, 90)
+    front = [dict(fa=x, hit=y) for x, y in pts]
+    w = overlap.weight_ranges(front, "hit", "fa")
+    assert w[0] == (50.0, float("inf")) and w[1] == (20.0, 50.0) and np.isnan(w[2][0]) and w[3] == (0.0, 20.0)
+
+
+def test_maps_missing_from_the_sweep_table_are_skipped(sweep):
+    """Left-over maps of an earlier run are skipped (with a warning) unless asked for."""
+    out, roads, yards = sweep
+    stale = dict(focal_radius_m=5.0, max_slope_deg=5.0, water_buffer_m=4.0, k=9.0, min_area_m2=10.0)
+    write_map(out / "maps" / f"flood_{workflow._tag(stale)}.tif", np.zeros(SHAPE, np.uint8))
+    s = overlap.compare([str(out)], [str(roads)], area="scene")
+    assert s["n_maps"] == 5 and "earlier run" in (out / "overlap" / "overlap.log").read_text()
+    s = overlap.compare([str(out)], [str(roads)], area="scene", include_unlisted=True)
+    assert s["n_maps"] == 6
 
 
 def test_permanent_water_is_not_background(tmp_path):
