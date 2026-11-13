@@ -17,15 +17,15 @@ normalization:                  # remove the scene-wide brightness offset betwee
 
 sweep:                          # single value, list, or {start, stop, step} (inclusive)
   focal_radius_m: {start: 1, stop: 10, step: 0.5}  # NDFI focal-mean radius (0 = none)
-  k: {start: 0, stop: 2.0, step: 0.1}
-  min_area_m2: [5, 50, 100, 500]
+  k: {start: -2.0, stop: 2.0, step: 0.25}
+  min_area_m2: [2, 5, 10, 25, 50, 100, 500]
   max_slope_deg: 5
+  water_buffer_m: 0             # grow (+) / shrink (-) the water mask in metres; e.g. [0, 10, 20] to sweep it
 
 ancillary:
   cache_dir: ~/.cache/capella_flood
   water:
-    source: auto                # C-CAP 1 m, else NAIP 0.6 m NDWI, else JRC 30 m | ccap | naip | jrc_gsw | file | none
-    naip: {ndwi_threshold: otsu, min_area_m2: 100}
+    source: nhd                 # USGS NHDPlus HR water polygons (no marsh) | vector (your shapefile) | file | none
   dem: {source: usgs_3dep}      # usgs_3dep (US) | copernicus_glo30 (global) | file (path:) | none
 
 reference:                      # optional; enables agreement metrics and "best" selection

@@ -43,7 +43,7 @@ def _config(tmp_path, paths, n_pre, water, dem, **overrides):
     cfg = dict(pre_flood=paths[:n_pre], post_flood=paths[n_pre:], output_dir=str(tmp_path / "out"),
                resolution_m=2.0,
                sweep=dict(focal_radius_m=[0, 4], k={"start": 0.5, "stop": 2.0, "step": 0.5},
-                          min_area_m2=[16, 160], max_slope_deg=5, water_min_months=[4, 12]),
+                          min_area_m2=[16, 160], max_slope_deg=5, water_buffer_m=[0, 4]),
                ancillary=dict(water={"source": "file", "path": water},
                               dem={"source": "file", "path": dem, "resolution_m": 2.0}))  # settings
     return workflow._deep_merge(cfg, overrides)  # apply test-specific settings
@@ -98,10 +98,10 @@ def test_sweep_with_reference_and_ancillary(tmp_path, event):
 def test_write_all_maps_and_no_best_without_reference(tmp_path, event):
     """write_maps: all writes one map per combination; without a reference no 'best' is chosen."""
     _, paths, water, dem, _ = event  # inputs
-    cfg = _config(tmp_path, paths, 2, water, dem, sweep={"focal_radius_m": 4, "water_min_months": 4},
+    cfg = _config(tmp_path, paths, 2, water, dem, sweep={"focal_radius_m": 4, "water_buffer_m": 0},
                   outputs={"write_maps": "all"})  # 1 x 4 x 2 x 1 x 1 combinations
     summary = workflow.run_workflow(cfg)  # run
-    assert len(list((tmp_path / "out" / "maps").glob("flood_r4_k*_a*_s5_w4.tif"))) == 8  # one map each
+    assert len(list((tmp_path / "out" / "maps").glob("flood_r4_k*_a*_s5_w0.tif"))) == 8  # one map each
     assert summary["best"] is None and "flood_map" not in summary["outputs"]  # nothing to rank by
     cfg["outputs"]["write_maps"], cfg["output_dir"] = "best", str(tmp_path / "out_best")  # ask for a best map
     summary = workflow.run_workflow(cfg)  # rerun
@@ -140,8 +140,8 @@ def test_example_config_parses(tmp_path):
     cfg = workflow.load_config(path)  # parse with defaults
     values = workflow.sweep_values(cfg)  # expanded sweep
     assert values["focal_radius_m"] == [25.0, 50.0, 75.0] and len(values["k"]) == 16  # documented values
-    assert cfg["ancillary"]["water"]["source"] == "auto" and cfg["ancillary"]["water"]["refine"]["enabled"] is False
-    assert cfg["ancillary"]["water"]["naip"]["ndwi_threshold"] == "otsu"  # NAIP settings present
+    assert cfg["ancillary"]["water"]["source"] == "nhd" and values["water_buffer_m"] == [0.0]  # vector water default
+    assert 466 not in cfg["ancillary"]["water"]["nhd"]["waterbody_ftypes"]  # marshes are never permanent water
     assert cfg["ancillary"]["dem"]["source"] == "usgs_3dep"
 
 
@@ -151,8 +151,7 @@ def test_run_log_has_timestamped_steps_and_is_closed(tmp_path, event):
     import re  # line format
 
     _, paths, water, dem, ref = event  # inputs
-    cfg = _config(tmp_path, paths, 2, water, dem, reference={"mask": ref}, sweep={"focal_radius_m": 4},
-                  ancillary={"water": {"refine": {"enabled": True}}})  # optional refinement switched on
+    cfg = _config(tmp_path, paths, 2, water, dem, reference={"mask": ref}, sweep={"focal_radius_m": 4})  # settings
     workflow.run_workflow(cfg)  # run
     lines = (tmp_path / "out" / "run.log").read_text().splitlines()  # log contents
     stamp = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \| (INFO|WARNING|ERROR|DEBUG) +\| capella_flood\.")  # format
@@ -162,7 +161,7 @@ def test_run_log_has_timestamped_steps_and_is_closed(tmp_path, event):
         assert f"[{i}/{workflow.N_STEPS}] done in" in text
     assert "best combination by ToAgr" in text and "finished in" in text  # helpful summary lines
     assert "water layer (file)" in text and "slope (file" in text  # ancillary statistics from other modules
-    assert "after shoreline refinement" in text and "Otsu threshold" in text  # water mask placed with the pre scan
+    assert "water buffer +4 m" in text and "permanent water inside the scan overlap" in text  # buffered masks
     handlers = logging.getLogger("capella_flood").handlers  # package handlers after the run
     assert not any(isinstance(h, logging.FileHandler) for h in handlers)  # no leaked file handles
 
@@ -202,7 +201,7 @@ def test_normalization_removes_a_calibration_offset(tmp_path):
     results = {}  # best agreement with and without normalization
     for enabled in (True, False):
         cfg = _config(tmp_path, paths, 2, water, dem, reference={"mask": ref}, output_dir=str(tmp_path / f"o{enabled}"),
-                      normalization={"enabled": enabled}, sweep={"focal_radius_m": 4, "water_min_months": 4})
+                      normalization={"enabled": enabled}, sweep={"focal_radius_m": 4, "water_buffer_m": 0})
         summary = workflow.run_workflow(cfg)  # run
         results[enabled] = summary["best"]["ToAgr"]  # best IoU over the k / area sweep
         if enabled:  # estimate and log
@@ -210,3 +209,26 @@ def test_normalization_removes_a_calibration_offset(tmp_path):
             assert "removed -" in (tmp_path / "oTrue" / "run.log").read_text()
             assert any("check the calibration" in w for w in summary["warnings"])  # large offset flagged
     assert results[True] > 80 and results[True] > results[False] + 5  # normalization clearly helps
+
+
+def test_removed_water_options_fail_with_a_clear_message(tmp_path, event):
+    """Configurations written for the old C-CAP / NAIP / JRC water masking stop before any processing."""
+    _, paths, water, dem, _ = event  # inputs
+    cfg = _config(tmp_path, paths, 2, water, dem, ancillary={"water": {"source": "auto"}})
+    with pytest.raises(ValueError, match="were removed"):
+        workflow.run_workflow(cfg)
+    cfg = _config(tmp_path, paths, 2, water, dem)
+    cfg["sweep"] = {"water_min_months": 4}
+    with pytest.raises(ValueError, match="water_buffer_m"):
+        workflow.run_workflow(cfg)
+
+
+def test_buffered_water_mask_is_applied(tmp_path, event):
+    """A positive water buffer widens the permanent-water class in the flood map by that distance."""
+    _, paths, water, dem, _ = event  # inputs
+    cfg = _config(tmp_path, paths, 2, water, dem, sweep={"focal_radius_m": 4, "k": 1.5, "min_area_m2": 16,
+                                                          "water_buffer_m": [0, 6]}, outputs={"write_maps": "all"})
+    workflow.run_workflow(cfg)
+    maps = {b: raster.read_raster(next((tmp_path / "out" / "maps").glob(f"flood_*_w{b}.tif"))).data for b in (0, 6)}
+    n0, n6 = (np.count_nonzero(maps[b][:, :60] == ndfi.PERMANENT_WATER) for b in (0, 6))  # flat western part
+    assert n6 - n0 == pytest.approx(2 * 3 * 60, rel=0.15)  # 6 m = 3 px on a 2 m grid, on both banks of the river

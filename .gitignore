@@ -1,3 +1,14 @@
+# OS / editor
 .DS_Store
+.vscode/
+.idea/
+
+# Python build and test artefacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# large inputs and run outputs (not versioned)
 data/
 results/

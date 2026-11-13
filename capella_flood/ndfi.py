@@ -10,7 +10,7 @@ Engine script:
    radius 50 m in the original code).
 4. Min-max rescale to ``[0, 1]`` (GEE ``unitScale``).
 5. Threshold at ``mean - k * std`` (equation 4).
-6. Remove permanent water (JRC seasonality >= 4 months) and slopes >= 5
+6. Remove permanent water (a vector-based mask here; JRC >= 4 months in GEE) and slopes >= 5
    degrees, then drop flood regions smaller than the minimum mapping unit
    (GEE ``connectedPixelCount().gte(25)``, 8-connected).
 
@@ -377,34 +377,6 @@ def slope_degrees(dem, pixel_size):
     z = np.asarray(dem, dtype=np.float64)  # elevations
     dzdy, dzdx = np.gradient(z, abs(pixel_size[1]), abs(pixel_size[0]))  # central differences per metre
     return np.degrees(np.arctan(np.hypot(dzdx, dzdy))).astype(np.float32)  # slope angle
-
-
-def permanent_water_mask(seasonality, min_months=4):
-    """Permanent water from JRC GSW ``seasonality`` (months of water per year).
-
-    Parameters
-    ----------
-    seasonality : array_like
-        JRC Global Surface Water seasonality (0-12; 255 = no data).
-    min_months : int, default 4
-        GEE code: ``swater.gte(4)``.
-
-    Returns
-    -------
-    numpy.ndarray of bool
-        True where water is present at least ``min_months`` months.
-
-    References
-    ----------
-    .. [1] Pekel, J.-F., Cottam, A., Gorelick, N., Belward, A. S. (2016). High-resolution mapping of
-           global surface water and its long-term changes. Nature 540, 418-422
-    .. [2] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H., Moradkhani, H. (2023). Fast flood
-           extent monitoring with SAR change detection using Google Earth Engine. IEEE Trans.
-           Geosci. Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097 (``seasonality >= 4``)
-    """
-    s = np.asarray(seasonality, dtype=np.float32)  # tolerate NaN fill
-    with np.errstate(invalid="ignore"):  # NaN compares False
-        return (s >= min_months) & (s <= 12)  # 255 (no data) is not water
 
 
 def slope_ok_mask(slope, max_slope_deg=5.0, mask_missing=False):

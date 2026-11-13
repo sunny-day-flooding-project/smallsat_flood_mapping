@@ -99,10 +99,8 @@ def test_threshold_value_equation_4():
 # --------------------------------------------------------------------------
 # masks and regions
 # --------------------------------------------------------------------------
-def test_water_and_slope_masks():
-    """seasonality >= months is water (255 is not); missing slope is kept unless masked."""
-    np.testing.assert_array_equal(ndfi.permanent_water_mask(np.array([0, 3, 4, 12, 255]), 4),
-                                  [False, False, True, True, False])  # GEE swater.gte(4); 255 = no data
+def test_slope_masks():
+    """Missing slope is kept unless masked; steeper than the limit is masked."""
     s = np.array([0.0, 4.9, 5.0, np.nan])  # slope with one missing value
     np.testing.assert_array_equal(ndfi.slope_ok_mask(s, 5.0), [True, True, False, True])  # missing kept
     np.testing.assert_array_equal(ndfi.slope_ok_mask(s, 5.0, mask_missing=True), [True, True, False, False])  # GEE

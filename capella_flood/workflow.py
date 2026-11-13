@@ -5,9 +5,9 @@ Pipeline (module in brackets)::
     Capella GEO DN --calibrate--> sigma0 per scan            [raster]
       -> common grid, block averaging (multilooking)         [grid]
       -> mean(pre) / min(post) composites                    [ndfi]
-      -> permanent water and slope                           [ancillary]
+      -> permanent water (vector) and slope                  [water, ancillary]
       -> remove the post - pre offset over stable land -> NDFI   [ndfi]
-      -> sweep: focal radius x slope x water months x k x min area
+      -> sweep: focal radius x slope x water buffer x k x min area
            focal mean -> min-max -> mean - k std -> masks -> MMU   [ndfi]
       -> optional agreement with a reference flood map      [evaluate]
 
@@ -20,7 +20,7 @@ Every entry under ``sweep:`` accepts a single value, a list, or a range
 ``{start, stop, step}`` (inclusive). All combinations are evaluated. The
 loops are nested so expensive work is done as rarely as possible: the NDFI
 is smoothed once per radius, regions are labelled once per (radius, slope,
-water months, k), and each minimum area is then a cheap size filter.
+water buffer, k), and each minimum area is then a cheap size filter.
 """
 
 from __future__ import annotations  # postpone annotation evaluation
@@ -37,7 +37,7 @@ from pathlib import Path  # filesystem paths
 import numpy as np  # array maths
 import yaml  # configuration files
 
-from . import ancillary, evaluate, grid, ndfi, raster  # pipeline modules
+from . import ancillary, evaluate, grid, ndfi, raster, water  # pipeline modules
 from .raster import Raster  # raster container
 
 LOG = logging.getLogger("capella_flood.workflow")  # explicit: __name__ is "__main__" under python -m
@@ -46,7 +46,7 @@ LOG_FORMAT = "%(asctime)s | %(levelname)-7s | %(name)-24s | %(message)s"  # one 
 LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"  # timestamp format
 N_STEPS = 8  # numbered workflow steps (see run_workflow)
 
-SWEEP_KEYS = ("focal_radius_m", "max_slope_deg", "water_min_months", "k", "min_area_m2")  # loop order (outer -> inner)
+SWEEP_KEYS = ("focal_radius_m", "max_slope_deg", "water_buffer_m", "k", "min_area_m2")  # loop order (outer -> inner)
 
 DEFAULT_CONFIG = {
     "pre_flood": [],  # one or two reference GeoTIFFs
@@ -71,23 +71,20 @@ DEFAULT_CONFIG = {
         "k": 1.5,  # equation (4) coefficient (paper default 1.5)
         "min_area_m2": 2500.0,  # minimum flood region (25 Sentinel-1 pixels)
         "max_slope_deg": 5.0,  # steeper terrain is masked
-        "water_min_months": 4,  # JRC seasonality >= this is coarse permanent water (no effect for C-CAP pixels)
+        "water_buffer_m": 0.0,  # grow (+) or shrink (-) the permanent-water mask by this distance
     },
     "connectivity": 8,  # region connectivity (GEE connectedPixelCount: 8)
     "ancillary": {
         "cache_dir": "~/.cache/capella_flood",  # downloaded tiles
-        "water": {"source": "auto", "classes": None, "path": None,  # auto | ccap | naip | jrc_gsw | file | none
-                  "url": None, "url_template": None,  # C-CAP endpoint / JRC template overrides
-                  "naip": {"url": None,  # NAIP endpoint override
-                           "ndwi_threshold": "otsu",  # "otsu" (within ndwi_bounds) or a number
-                           "ndwi_bounds": [0.1, 0.5],  # plausible range for the Otsu threshold
-                           "min_area_m2": 100.0,  # smaller water specks / land holes removed
-                           "smoothing_m": 0.0},  # optional focal mean of NDWI before thresholding
-                  "refine": {"enabled": False,  # optionally re-place the shoreline with the pre-flood scan
-                             "buffer_m": 60.0,  # shoreline band half-width (two JRC pixels)
-                             "smoothing_m": 3.0,  # focal mean before thresholding
-                             "min_area_m2": 100.0,  # smaller water specks / land holes removed
-                             "min_contrast_db": 3.0}},  # minimum water / land contrast
+        "water": {"source": "nhd",  # nhd (USGS NHDPlus HR, US) | vector | file | none
+                  "path": None,  # vector: shapefile(s); file: raster(s)
+                  "invert": False,  # vector polygons are land (e.g. GSHHG): water is outside them
+                  "seeds": None,  # vector polylines (coastline): [[lon, lat], ...] points in water
+                  "epsg": None,  # vector: CRS override when a .prj is missing
+                  "classes": None,  # file: raster values meaning water (default: any non-zero)
+                  "nhd": {"url": None,  # NHDPlus HR MapServer override
+                          "area_ftypes": list(water.NHD_AREA_FTYPES),  # SeaOcean, BayInlet, StreamRiver, CanalDitch
+                          "waterbody_ftypes": list(water.NHD_WATERBODY_FTYPES)}},  # LakePond, Reservoir, Estuary
         "dem": {"source": "usgs_3dep", "path": None, "url_template": None,  # usgs_3dep | copernicus_glo30 | file | none
                 "resolution_m": None, "mask_missing": False},  # DEM spacing; mask pixels without DEM
     },
@@ -130,12 +127,16 @@ sweep:                          # single value, list, or {start, stop, step} (in
   k: {start: 0.5, stop: 2.0, step: 0.1}
   min_area_m2: [500, 1000, 2500]
   max_slope_deg: 5
+  water_buffer_m: 0             # grow (+) / shrink (-) the permanent-water mask, metres
 
 ancillary:
   cache_dir: ~/.cache/capella_flood
   water:
-    source: auto                # C-CAP 1 m, else NAIP 0.6 m NDWI, else JRC 30 m | ccap | naip | jrc_gsw | file | none
-    naip: {ndwi_threshold: otsu, min_area_m2: 100}
+    source: nhd                 # nhd (USGS NHDPlus HR, US) | vector | file | none
+    # source: vector            # your own shapefile(s):
+    # path: data/water.shp      #   polygons = water
+    # invert: true              #   ...or polygons = land, water outside (e.g. GSHHG)
+    # seeds: [[-76.40, 34.86]]  #   coastline polylines: [lon, lat] points in water
   dem: {source: usgs_3dep}      # usgs_3dep (US) | copernicus_glo30 (global) | file (path:) | none
 
 reference:                      # optional; enables agreement metrics and "best" selection
@@ -299,6 +300,12 @@ def parse_values(spec):
 
 def sweep_values(cfg):
     """Value lists of all sweep parameters, in loop order."""
+    unknown = set(cfg["sweep"]) - set(SWEEP_KEYS)  # e.g. options of earlier versions
+    if "water_min_months" in unknown:
+        raise ValueError("sweep.water_min_months was removed with the JRC water layer; "
+                         "use sweep.water_buffer_m (metres to grow / shrink the water mask)")
+    if unknown:
+        raise ValueError(f"unknown sweep parameter(s) {sorted(unknown)}; valid: {list(SWEEP_KEYS)}")
     return {key: parse_values(cfg["sweep"][key]) for key in SWEEP_KEYS}  # expand every entry
 
 
@@ -306,7 +313,7 @@ def _check_inputs_exist(cfg):
     """Fail fast if any configured input file is missing."""
     paths = _as_list(cfg["pre_flood"]) + _as_list(cfg["post_flood"])  # SAR scans
     for key in ("water", "dem"):  # local ancillary files
-        if cfg["ancillary"][key].get("source") == "file":
+        if cfg["ancillary"][key].get("source") in ("file", "vector"):
             paths += _as_list(cfg["ancillary"][key].get("path"))
     paths += [cfg["reference"][k] for k in ("mask", "mndwi", "cloud_mask")]  # reference rasters
     missing = [str(p) for p in paths if p and not Path(p).exists()]  # configured but absent
@@ -413,7 +420,7 @@ def _write(out_dir, name, transform, crs, data, dtype=np.float32, nodata=float("
 def _tag(params):
     """Compact file-name tag of one parameter combination."""
     return (f"r{params['focal_radius_m']:g}_k{params['k']:g}_a{params['min_area_m2']:g}"
-            f"_s{params['max_slope_deg']:g}_w{params['water_min_months']:g}")
+            f"_s{params['max_slope_deg']:g}_w{params['water_buffer_m']:g}")
 
 
 def _load_reference(cfg, transform, shape, crs, pixel_size):
@@ -431,51 +438,6 @@ def _load_reference(cfg, transform, shape, crs, pixel_size):
                                               cloud, min_px)
         return water, cloud
     return None, cloud  # no reference configured
-
-
-def _permanent_water(seasonality, pre_db, pixel_size, months_values, water_cfg):
-    """Permanent-water mask for each ``water_min_months`` value, refined with the pre-flood scan.
-
-    Parameters
-    ----------
-    seasonality : numpy.ndarray of uint8
-        Months-of-water layer on the grid (255 = no data).
-    pre_db : numpy.ndarray
-        Pre-flood composite in dB (NaN = no data).
-    pixel_size : tuple of float
-        Grid spacing in metres.
-    months_values : list of float
-        Swept ``water_min_months`` values.
-    water_cfg : dict
-        ``ancillary.water`` settings (``refine`` may be a bool or a dict).
-
-    Returns
-    -------
-    dict
-        ``{months: bool mask}``.
-    """
-    ref = water_cfg.get("refine", False)  # refinement settings (off by default)
-    ref = {"enabled": bool(ref)} if not isinstance(ref, dict) else ref  # accept refine: true / false
-    out = {}  # mask per months value
-    for months in months_values:  # each swept threshold
-        coarse = ndfi.permanent_water_mask(seasonality, months)  # coarse mask
-        if not ref.get("enabled", False):  # refinement switched off
-            LOG.info("permanent water (>= %g months): %.2f%% of the grid", months, _pct(coarse))
-            out[months] = coarse
-            continue
-        mask, info = ancillary.refine_water_with_sar(
-            coarse, pre_db, pixel_size, buffer_m=ref.get("buffer_m", 60.0), smoothing_m=ref.get("smoothing_m", 3.0),
-            min_area_m2=ref.get("min_area_m2", 100.0), min_contrast_db=ref.get("min_contrast_db", 3.0))  # refine
-        if info["applied"]:  # describe what the refinement did
-            LOG.info("permanent water (>= %g months): %.2f%% -> %.2f%% of the grid after shoreline refinement "
-                     "(band %.1f%% of grid, Otsu threshold %.1f dB, water %.1f dB vs land %.1f dB, %.2f%% relabelled)",
-                     months, _pct(coarse), _pct(mask), info["band_pct"], info["threshold_db"],
-                     info["dark_mean_db"], info["bright_mean_db"], info["changed_pct"])
-        else:  # coarse mask kept
-            LOG.warning("permanent water (>= %g months): shoreline refinement skipped (%s); using the coarse mask",
-                        months, info["reason"])
-        out[months] = mask
-    return out
 
 
 # --------------------------------------------------------------------------
@@ -499,7 +461,7 @@ def run_sweep(ndfi_raw, pixel_size, values, *, mode="db_abs", normalize_percenti
     normalize_percentiles : tuple of float, optional
         Robust min-max rescaling (see :func:`ndfi.minmax_normalize`).
     water_masks : dict, optional
-        Permanent-water mask (bool array) for each ``water_min_months``
+        Permanent-water mask (bool array) for each ``water_buffer_m``
         value; None disables water masking.
     slope : numpy.ndarray, optional
         Slope (degrees) on the grid; None disables the slope mask.
@@ -528,7 +490,7 @@ def run_sweep(ndfi_raw, pixel_size, values, *, mode="db_abs", normalize_percenti
     direction = ndfi.FLOOD_DIRECTION[mode]  # flooded side of the threshold
     pixel_area = abs(pixel_size[0] * pixel_size[1])  # m^2 per pixel
     min_px = {a: ndfi.min_pixels_for_area(a, pixel_size) for a in values["min_area_m2"]}  # MMU in pixels
-    waters = {m: (None if water_masks is None else water_masks[m]) for m in values["water_min_months"]}  # per months
+    waters = {b: (None if water_masks is None else water_masks[b]) for b in values["water_buffer_m"]}  # per buffer
     slopes = {s: (None if slope is None else ndfi.slope_ok_mask(slope, s, mask_missing_dem))
               for s in values["max_slope_deg"]}  # slope mask per angle
     rows = []  # results table
@@ -542,8 +504,8 @@ def run_sweep(ndfi_raw, pixel_size, values, *, mode="db_abs", normalize_percenti
         mean, std = ndfi.scene_stats(norm)  # scene statistics for equation (4)
         if on_radius is not None:  # e.g. write the smoothed index
             on_radius(radius, norm)
-        for max_slope, months in itertools.product(values["max_slope_deg"], values["water_min_months"]):  # masks
-            water, slope_ok = waters[months], slopes[max_slope]  # masks for this combination
+        for max_slope, buffer in itertools.product(values["max_slope_deg"], values["water_buffer_m"]):  # masks
+            water, slope_ok = waters[buffer], slopes[max_slope]  # masks for this combination
             domain = valid if slope_ok is None else (valid & slope_ok)  # evaluated (not masked) pixels
             ref = None if reference is None else (reference & ~water if water is not None else reference)  # new water only
             for k in values["k"]:  # threshold coefficients
@@ -552,7 +514,7 @@ def run_sweep(ndfi_raw, pixel_size, values, *, mode="db_abs", normalize_percenti
                                        connectivity)  # label once per threshold
                 for area in values["min_area_m2"]:  # cheap size filters
                     flood = regions.keep(min_px[area])  # final flood pixels
-                    params = dict(focal_radius_m=radius, max_slope_deg=max_slope, water_min_months=months,
+                    params = dict(focal_radius_m=radius, max_slope_deg=max_slope, water_buffer_m=buffer,
                                   k=k, min_area_m2=area)  # this combination
                     row = dict(params, min_pixels=min_px[area], threshold=thr, ndfi_mean=mean, ndfi_std=std,
                                rescale_min=lo, rescale_max=hi,
@@ -608,6 +570,10 @@ def run_workflow(config):
         raise ValueError(f"ndfi.mode must be one of {ndfi.MODES}")
     if cfg["outputs"]["select_by"] not in evaluate.METRICS:  # validate early
         raise ValueError(f"outputs.select_by must be one of {evaluate.METRICS}")
+    src = cfg["ancillary"]["water"].get("source")  # water source (validated before any processing)
+    if src in water.REMOVED_SOURCES or (src is not None and src not in water.SOURCES):
+        raise ValueError(f"ancillary.water.source: {src} is not available; use one of {water.SOURCES} "
+                         "(C-CAP, NAIP and JRC water masking were removed)")
     values = sweep_values(cfg)  # expanded sweep (validates the specs)
     _check_inputs_exist(cfg)  # fail before any heavy processing
     out_dir = Path(cfg["output_dir"])  # output folder
@@ -658,8 +624,9 @@ def _run(cfg, values, pre_paths, post_paths, out_dir):
         epsg = raster.crs_epsg(crs)  # grid EPSG code
         if grid.is_geographic(crs):  # metres are assumed everywhere below
             raise ValueError("analysis grid is geographic (degrees); use projected (e.g. UTM) inputs")
-        if any(anc[k].get("source") in ("jrc_gsw", "usgs_3dep", "copernicus_glo30") for k in ("water", "dem")):
-            grid.utm_zone_from_epsg(epsg)  # downloaded tiles are warped with the built-in UTM projection
+        if (anc["dem"].get("source") in ("usgs_3dep", "copernicus_glo30")
+                or anc["water"].get("source") in ("nhd", "vector")):
+            grid.utm_zone_from_epsg(epsg)  # downloads / vectors are placed with the built-in UTM projection
         pixel_size = (abs(transform[1]), abs(transform[5]))  # (xres, yres) in metres
         n_px = shape[0] * shape[1]  # grid size
         summary["grid"] = dict(transform=list(transform), shape=list(shape), epsg=epsg, pixel_size_m=list(pixel_size))
@@ -700,26 +667,23 @@ def _run(cfg, values, pre_paths, post_paths, out_dir):
         n_both = int(np.count_nonzero(both))  # overlap size
         LOG.info("pre and post scans overlap on %.1f%% of the grid rectangle, i.e. on %s of the scan footprints",
                  _pct(both), ", ".join(f"{100 * n_both / n:.0f}% of {k}" for k, n in footprint.items()))
-        seasonality = ancillary.water_seasonality(anc["water"], transform, shape, crs, anc["cache_dir"],
-                                                  needed=both)  # water where the NDFI will exist
+        water_masks = water.water_masks(anc["water"], transform, shape, crs, anc["cache_dir"],
+                                        values["water_buffer_m"], pixel_size)  # {buffer: mask} or None
+        if water_masks is not None:
+            LOG.info("permanent water inside the scan overlap: %s", ", ".join(
+                f"{100 * np.count_nonzero(m & both) / max(n_both, 1):.1f}% (buffer {b:g} m)"
+                for b, m in water_masks.items()))
         slope = ancillary.slope(anc["dem"], transform, shape, crs, anc["cache_dir"])  # degrees
         if outs["write_intermediates"]:  # inspectable ancillary layers
-            if seasonality is not None:
-                _write(out_dir, "water_seasonality.tif", transform, crs, seasonality, np.uint8,
-                       ancillary.WATER_NODATA)
             if slope is not None:
                 _write(out_dir, "slope_deg.tif", transform, crs, slope)
         if slope is not None and not np.isfinite(slope).any():  # no DEM at all
             warn("no DEM data covers the grid; slope mask has no effect "
                  "(outside the US use ancillary.dem.source: copernicus_glo30)")
         pre_db = mean_before if mode == "db_abs" else raster.intensity_to_db(mean_before)  # reference in dB
-        water_masks = None if seasonality is None else _permanent_water(seasonality, pre_db, pixel_size,
-                                                                          values["water_min_months"], anc["water"])
         if water_masks is not None and outs["write_intermediates"]:  # final mask(s) used by the sweep
-            for months, mask in water_masks.items():
-                _write(out_dir, f"permanent_water_w{months:g}.tif", transform, crs, mask, np.uint8, 255)
-        if anc["water"].get("source") == "ccap" and len(values["water_min_months"]) > 1:  # sweep has no effect
-            warn("water_min_months is swept but has no effect with C-CAP water; drop it from the sweep")
+            for b, mask in water_masks.items():
+                _write(out_dir, f"permanent_water_w{b:g}.tif", transform, crs, mask, np.uint8, 255)
 
     # 5. radiometric normalization and NDFI ------------------------------------------
     with _Step(5, "Normalizing the scans radiometrically and computing the NDFI"):
@@ -730,7 +694,7 @@ def _run(cfg, values, pre_paths, post_paths, out_dir):
         if norm_cfg.get("enabled", True):  # relative radiometric normalization (refs in ndfi.radiometric_offset)
             stable = both.copy()  # pixels allowed in the estimate
             if water_masks is not None and norm_cfg.get("exclude_water", True):  # permanent water is not land
-                stable &= ~water_masks[min(water_masks)]  # most inclusive water mask
+                stable &= ~water_masks[max(water_masks)]  # most inclusive water mask (largest buffer)
             offset, info = ndfi.radiometric_offset(pre_db, post_db, stable, norm_cfg.get("method", "mode"))
             summary["normalization"] = info  # record the estimate
             if offset is None:  # not enough stable land
