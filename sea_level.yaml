@@ -1,0 +1,38 @@
+# Capella NDFI flood mapping (Hamidi et al. 2023 workflow) - example configuration
+pre_flood:                      # one or two non-flooded reference scans
+  - data/CAPELLA_C15_SP_GEO_HH_20251229154422_20251229154449.tif
+post_flood:                     # the flood scan
+  - data/CAPELLA_C17_SP_GEO_HH_20250912181840_20250912181848.tif
+output_dir: results/sept2025_v5
+input_scale: auto               # auto | capella_dn | amplitude | intensity | db
+scale_factors: {}               # e.g. {CAPELLA_post.tif: 0.000123} if metadata is missing
+resolution_m: 1.0               # analysis grid; averaging to coarser pixels reduces speckle
+
+ndfi:
+  mode: linear                  # db_abs = GEE code; linear = Cian et al. (2018) form
+
+normalization:                  # remove the scene-wide brightness offset between the scans
+  enabled: true
+  method: mode                  # mode (robust to large floods) | median
+
+sweep:                          # single value, list, or {start, stop, step} (inclusive)
+  focal_radius_m: {start: 1, stop: 10, step: 0.5}  # NDFI focal-mean radius (0 = none)
+  k: {start: 0, stop: 2.0, step: 0.1}
+  min_area_m2: [5, 50, 100, 500]
+  max_slope_deg: 5
+
+ancillary:
+  cache_dir: ~/.cache/capella_flood
+  water:
+    source: auto                # C-CAP 1 m, else NAIP 0.6 m NDWI, else JRC 30 m | ccap | naip | jrc_gsw | file | none
+    naip: {ndwi_threshold: otsu, min_area_m2: 100}
+  dem: {source: usgs_3dep}      # usgs_3dep (US) | copernicus_glo30 (global) | file (path:) | none
+
+reference:                      # optional; enables agreement metrics and "best" selection
+  mask: null                    # binary flood raster, 1 = flood
+  mndwi: null                   # or an MNDWI raster (water if > mndwi_threshold)
+  cloud_mask: null
+
+outputs:
+  write_maps: all              # best | all | none
+  select_by: ToAgr              # Agr | ToAgr | precision | F1
