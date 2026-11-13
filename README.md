@@ -155,7 +155,7 @@ because dark roofs and shadows can pass as water there.
 |---|---|---|
 | `nhd` (default) | USGS **NHDPlus High Resolution** polygons for the scene, queried from the National Map service and cached | United States only; mapped at 1:24,000 or better. Kept feature types (FType): NHDArea 445 SeaOcean, 312 BayInlet, 460 StreamRiver, 336 CanalDitch; NHDWaterbody 390 LakePond, 436 Reservoir, 493 Estuary. **Left out on purpose: 466 SwampMarsh and 364 Foreshore**, because marshes and tidal flats are land that can flood. The lists are configurable (`water.nhd.area_ftypes`, `water.nhd.waterbody_ftypes`). |
 | `vector` | Your own shapefile(s) (`path:`) | **Polygons** are water. With `invert: true`, polygons are **land** and everything outside them is water, as with GSHHG land polygons. **Polylines** such as a coastline split the grid into regions, and every region containing one of the `seeds` (`[lon, lat]` points in WGS84 that lie in open water) is water. CRS from the `.prj` (lat/lon, Web Mercator and UTM built in; others need `pyproj`), or `epsg:` |
-| `file` | A raster (`path:`) | Values listed in `classes:` are water (default: any non-zero value) |
+| `file` | A raster, or a folder of raster tiles (`path:`) | Values listed in `classes:` are water (default: any non-zero value). Rasters in WGS84 / NAD83 UTM (any zone) are read window by window and sampled at the grid pixel centres, so multi-gigabyte tiles are fine |
 | `none` | – | No water masking |
 
 Examples:
@@ -173,6 +173,21 @@ ancillary:
     path: data/coastline.shp
     seeds: [[-76.395, 34.875]]                          # a point in the water, lon/lat
 ```
+
+**Combining sources.** `extra:` lists further sources whose water is added (union) to
+the main one. Example: NHDPlus HR plus NOAA C-CAP 2021 1 m water, which also catches
+small ponds and tidal creeks missing from NHD:
+
+```yaml
+ancillary:
+  water:
+    source: nhd
+    extra:
+      - {source: file, path: data/2021_ccap_v2_water_nc_J1488422}   # folder of tiles, 1 = water
+```
+
+The log reports how much each extra source adds. On the Core Sound scene, C-CAP added
+1.2 km² (1.9 % of the grid) to the NHD mask.
 
 **Shoreline buffer.** A vector shoreline is never exactly where the water edge is in a
 particular scan, because of mapping scale, tide and erosion. The sweep parameter
@@ -557,6 +572,50 @@ python -m capella_flood.diagnostics results/sept2025_v5/overlap --ranking Road_F
 * In the ranking bootstrap, hit rates are pooled over the resampled features' pixels,
   and each map's false-alarm rate is kept fixed. The background is not resampled.
 * `--seed` makes the resampling reproducible (default 0).
+
+
+### Land cover of mapped flooding and road cross-sections
+
+`capella_flood.landcover` combines a scored sweep with NOAA C-CAP rasters and road
+centerlines (figures 11–12):
+
+```bash
+python -m capella_flood.landcover results/sept2025_decNoFlood/overlap \
+    --landcover data/2021_CCAP_J1488423 --impervious data/2021_ccap_v2_impervious_nc_J1488424 \
+    --centerlines data/CarteretGIS.CARTERET.Centerlines
+```
+
+* **`fig11_unreported_flood_landcover`**: flood pixels outside every observed feature,
+  for the best maps at `--weights` (default 1, 2.5, 3), split into land-cover
+  categories, in the evaluation area and over the whole scene. Each pixel gets the
+  first category that applies:
+  1. road surface: impervious and within `--road-surface-m` (6 m) of a centerline;
+  2. roadside: pervious and within `--roadside-m` (15 m);
+  3. other impervious;
+  4. marsh (emergent wetland);
+  5. other wetland;
+  6. developed pervious;
+  7. grass / agriculture;
+  8. forest / scrub;
+  9. bare / shore.
+
+  Permanent water (the sweep's water mask) is excluded. The 1 m impervious raster
+  decides categories 1–3. The 30 m land cover only labels the remaining pervious
+  pixels. The categories are also written as
+  `landcover_categories.tif`, with a legend CSV, for checking in a GIS.
+* **`fig12_road_cross_section`**: every land pixel within `--profile-m` (25 m) of a
+  centerline is binned by distance to its nearest centerline. Two groups are compared:
+  roads inside reported road-flooding features, and all other roads in the evaluation
+  area (the control). Panels, against distance:
+  * impervious share, which shows where the pavement ends;
+  * pre-flood and post-flood backscatter, and the change between them;
+  * the separability of flooded vs control roads (AUC);
+  * how often the best map flags each distance.
+
+  Pixels of other observation layers (for example yards) are left out of the profiles.
+
+Rasters in NAD83 / UTM (any zone) are sampled onto the grid with the built-in projection
+(nearest neighbour). Centerlines in State Plane need `pyproj`.
 
 ## Replicating the paper, and differences from it
 

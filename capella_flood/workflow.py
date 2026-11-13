@@ -82,6 +82,7 @@ DEFAULT_CONFIG = {
                   "seeds": None,  # vector polylines (coastline): [[lon, lat], ...] points in water
                   "epsg": None,  # vector: CRS override when a .prj is missing
                   "classes": None,  # file: raster values meaning water (default: any non-zero)
+                  "extra": [],  # more water sources added to the mask, e.g. [{source: file, path: <C-CAP water>}]
                   "nhd": {"url": None,  # NHDPlus HR MapServer override
                           "area_ftypes": list(water.NHD_AREA_FTYPES),  # SeaOcean, BayInlet, StreamRiver, CanalDitch
                           "waterbody_ftypes": list(water.NHD_WATERBODY_FTYPES)}},  # LakePond, Reservoir, Estuary
@@ -133,6 +134,8 @@ ancillary:
   cache_dir: ~/.cache/capella_flood
   water:
     source: nhd                 # nhd (USGS NHDPlus HR, US) | vector | file | none
+    # extra:                    # more water added to the mask, e.g. NOAA C-CAP 1 m water tiles (1 = water):
+    #   - {source: file, path: data/2021_ccap_v2_water_nc_J1488422}
     # source: vector            # your own shapefile(s):
     # path: data/water.shp      #   polygons = water
     # invert: true              #   ...or polygons = land, water outside (e.g. GSHHG)
@@ -266,6 +269,9 @@ def load_config(path_or_dict):
     for key in ("water", "dem"):  # local ancillary files
         p = cfg["ancillary"][key].get("path")
         cfg["ancillary"][key]["path"] = [fix(x) for x in p] if isinstance(p, list) else fix(p)
+    for extra in cfg["ancillary"]["water"].get("extra") or []:  # additional water sources
+        p = extra.get("path")
+        extra["path"] = [fix(x) for x in p] if isinstance(p, list) else fix(p)
     for key in ("mask", "mndwi", "cloud_mask"):  # reference rasters
         cfg["reference"][key] = fix(cfg["reference"][key])
     return cfg
@@ -315,6 +321,9 @@ def _check_inputs_exist(cfg):
     for key in ("water", "dem"):  # local ancillary files
         if cfg["ancillary"][key].get("source") in ("file", "vector"):
             paths += _as_list(cfg["ancillary"][key].get("path"))
+    for extra in cfg["ancillary"]["water"].get("extra") or []:  # additional water sources
+        if extra.get("source") in ("file", "vector"):
+            paths += _as_list(extra.get("path"))
     paths += [cfg["reference"][k] for k in ("mask", "mndwi", "cloud_mask")]  # reference rasters
     missing = [str(p) for p in paths if p and not Path(p).exists()]  # configured but absent
     if missing:  # report all of them at once
@@ -570,10 +579,11 @@ def run_workflow(config):
         raise ValueError(f"ndfi.mode must be one of {ndfi.MODES}")
     if cfg["outputs"]["select_by"] not in evaluate.METRICS:  # validate early
         raise ValueError(f"outputs.select_by must be one of {evaluate.METRICS}")
-    src = cfg["ancillary"]["water"].get("source")  # water source (validated before any processing)
-    if src in water.REMOVED_SOURCES or (src is not None and src not in water.SOURCES):
-        raise ValueError(f"ancillary.water.source: {src} is not available; use one of {water.SOURCES} "
-                         "(C-CAP, NAIP and JRC water masking were removed)")
+    wcfg = cfg["ancillary"]["water"]  # water sources (validated before any processing)
+    for src in [wcfg.get("source")] + [e.get("source") for e in (wcfg.get("extra") or [])]:
+        if src in water.REMOVED_SOURCES or (src is not None and src not in water.SOURCES):
+            raise ValueError(f"ancillary.water source {src!r} is not available; use one of {water.SOURCES} "
+                             "(C-CAP image-service, NAIP and JRC water masking were removed)")
     values = sweep_values(cfg)  # expanded sweep (validates the specs)
     _check_inputs_exist(cfg)  # fail before any heavy processing
     out_dir = Path(cfg["output_dir"])  # output folder

@@ -33,6 +33,14 @@ Sources (``ancillary.water.source``)
 ``none``
     No water masking.
 
+Several sources can be combined: ``extra`` lists further sources whose water is
+added (union) to the main one, e.g. NHDPlus HR plus NOAA C-CAP 1 m water::
+
+    water:
+      source: nhd
+      extra:
+        - {source: file, path: data/2021_ccap_v2_water_nc_J1488422}   # tiles; 1 = water
+
 Buffer (sweep parameter ``water_buffer_m``)
 -------------------------------------------
 Vector shorelines are not exactly where the water is on the day of the
@@ -45,6 +53,7 @@ values). It can be swept like the other parameters and ranked with
 from __future__ import annotations  # postpone annotation evaluation
 
 import json  # service responses
+import math  # windows
 import logging  # progress messages
 import urllib.parse  # query strings
 from pathlib import Path  # filesystem paths
@@ -62,6 +71,7 @@ NHD_URL = "https://hydro.nationalmap.gov/arcgis/rest/services/NHDPlus_HR/MapServ
 NHD_LAYERS = {"area": 8, "waterbody": 9}  # NHDArea and NHDWaterbody layer ids
 NHD_AREA_FTYPES = (445, 312, 460, 336)  # SeaOcean, BayInlet, StreamRiver, CanalDitch
 NHD_WATERBODY_FTYPES = (390, 436, 493)  # LakePond, Reservoir, Estuary (not 466 SwampMarsh)
+NONE = 255  # "no data" in sampled rasters
 NHD_PAGE = 1000  # features per request
 NHD_MAX_PAGES = 200  # safety limit on paging
 
@@ -202,13 +212,113 @@ def _water_side(lines, seeds, transform, shape, epsg):
     return mask | (barrier & ndimage.binary_dilation(mask))  # the shoreline pixels next to water are water
 
 
+def _tif_list(path):
+    """A raster file, or every .tif in a folder (tiles)."""
+    p = Path(path)
+    tifs = sorted(p.glob("*.tif")) if p.is_dir() else [p]
+    if not tifs:
+        raise FileNotFoundError(f"no .tif files in {p}")
+    return tifs
+
+
+def _to_source(x, y, grid_epsg, src):
+    """Grid coordinates to a source CRS (built-in UTM -> UTM; pyproj otherwise)."""
+    zone, south = grid.utm_zone_from_epsg(grid_epsg)
+    if src["kind"] == "utm":
+        lat, lon = grid.utm_inverse(x, y, zone, south)
+        return grid.utm_forward(lat, lon, src["zone"], src["south"])
+    if src["kind"] == "geographic":
+        lat, lon = grid.utm_inverse(x, y, zone, south)
+        return lon, lat
+    if vector.pyproj is None:
+        raise ValueError("this raster CRS needs pyproj")
+    tr = vector.pyproj.Transformer.from_crs(grid_epsg, src["epsg"], always_xy=True)
+    return tr.transform(x, y)
+
+
+def sample_rasters(layers, transform, shape, grid_epsg, chunk_rows=256):
+    """Nearest-neighbour samples of several (tiled) rasters at the grid pixel centres.
+
+    Parameters
+    ----------
+    layers : dict
+        Name -> list of raster tiles (same CRS within a layer).
+    transform, shape : tuple
+        North-up analysis grid (or a window of it).
+    grid_epsg : int
+        Grid CRS (WGS84 / UTM).
+
+    Returns
+    -------
+    dict
+        Name -> uint8 array (:data:`NONE` where no tile has data).
+
+    Notes
+    -----
+    Only the window of each tile that covers the grid is read, so multi-gigabyte
+    tiles are fine. NAD83 is treated as WGS84 (about 1 m).
+    """
+    x0, dx, _, y0, _, dy = transform
+    h, w = shape
+    out = {name: np.full(shape, NONE, np.uint8) for name in layers}
+    sources = {}  # name -> [(window data, window transform, source CRS)]
+    edge = np.linspace(0, 1, 64)
+    ex = np.concatenate([x0 + edge * w * dx, np.full(64, x0 + w * dx), x0 + edge * w * dx, np.full(64, x0)])
+    ey = np.concatenate([np.full(64, y0), y0 + edge * h * dy, np.full(64, y0 + h * dy), y0 + edge * h * dy])
+    for name, tiles in layers.items():
+        sources[name] = []
+        for t in tiles:
+            hd = raster.read_header(t)
+            src = vector.crs_from_epsg(raster.crs_epsg(hd.crs))
+            sx, sy = _to_source(ex, ey, grid_epsg, src)  # grid outline in the tile CRS
+            tx0, tdx, _, ty0, _, tdy = hd.transform
+            c0, c1 = math.floor((np.min(sx) - tx0) / tdx) - 2, math.ceil((np.max(sx) - tx0) / tdx) + 2
+            r0, r1 = math.floor((np.max(sy) - ty0) / tdy) - 2, math.ceil((np.min(sy) - ty0) / tdy) + 2
+            win = raster.read_window(t, r0, r1, c0, c1)
+            if win is not None:
+                sources[name].append((win.data, win.transform, src))
+        LOG.info("%s: %d of %d tile(s) overlap the grid", name, len(sources[name]), len(tiles))
+    for a in range(0, h, chunk_rows):  # grid pixel centres, chunk by chunk
+        b = min(h, a + chunk_rows)
+        cx, cy = np.meshgrid(x0 + (np.arange(w) + 0.5) * dx, y0 + (np.arange(a, b) + 0.5) * dy)
+        cache = {}  # projected centres per source CRS
+        for name, srcs in sources.items():
+            o = out[name][a:b]
+            for data, (wx0, wdx, _, wy0, _, wdy), src in srcs:
+                key = (src["kind"], src.get("zone"), src.get("south"), src.get("epsg"))
+                if key not in cache:
+                    cache[key] = _to_source(cx, cy, grid_epsg, src)
+                sx, sy = cache[key]
+                col = np.floor((sx - wx0) / wdx).astype(np.int64)
+                row = np.floor((sy - wy0) / wdy).astype(np.int64)
+                ok = (row >= 0) & (row < data.shape[0]) & (col >= 0) & (col < data.shape[1]) & (o == NONE)
+                o[ok] = data[row[ok], col[ok]]
+    return out
+
+
 def file_water(cfg, transform, shape, crs):
-    """Water mask from local raster(s): values in ``classes`` (default: any non-zero) are water."""
-    paths = _paths(cfg, "file")
-    vals = ancillary.mosaic_on_grid(paths, transform, shape, crs, "nearest", np.float32, np.nan)  # on the grid
-    have = np.isfinite(vals)
+    """Water mask from local raster(s) or folders of tiles: values in ``classes`` (default: any non-zero) are water.
+
+    Rasters in a WGS84 / NAD83 UTM or geographic CRS are sampled window by window at the
+    grid pixel centres (nearest neighbour); others are warped with :func:`ancillary.mosaic_on_grid`.
+    """
+    tifs = [t for p in _paths(cfg, "file") for t in _tif_list(p)]
+    epsg = raster.crs_epsg(crs)
     classes = cfg.get("classes")
-    water = have & (np.isin(vals, list(classes)) if classes else (vals != 0))
+    known = [t for t in tifs if vector.crs_from_epsg(raster.crs_epsg(raster.read_header(t).crs) or 0)["kind"]
+             in ("utm", "geographic")]
+    water = np.zeros(shape, bool)
+    have = np.zeros(shape, bool)
+    if known:
+        v = sample_rasters({"water raster": known}, transform, shape, epsg)["water raster"]
+        have |= v != NONE
+        water |= (v != NONE) & (np.isin(v, list(classes)) if classes else (v != 0))
+    other = [t for t in tifs if t not in known]
+    if other:
+        vals = ancillary.mosaic_on_grid(other, transform, shape, crs, "nearest", np.float32, np.nan)
+        ok = np.isfinite(vals)
+        have |= ok
+        water |= ok & (np.isin(vals, list(classes)) if classes else (vals != 0))
     if not have.any():
         LOG.warning("the water raster(s) have no data over the grid; no water will be removed")
     return water
@@ -217,8 +327,8 @@ def file_water(cfg, transform, shape, crs):
 # --------------------------------------------------------------------------
 # Entry point
 # --------------------------------------------------------------------------
-def base_mask(cfg, transform, shape, crs, cache_dir):
-    """Water mask on the analysis grid before any buffer (None for ``source: none``)."""
+def _single_mask(cfg, transform, shape, crs, cache_dir):
+    """Water mask of one source (None for ``none``)."""
     source = cfg.get("source", "nhd")
     if source in REMOVED_SOURCES:
         raise ValueError(f"water.source: {source} was removed (C-CAP / NAIP / JRC water masking); "
@@ -226,16 +336,49 @@ def base_mask(cfg, transform, shape, crs, cache_dir):
     if source not in SOURCES and source is not None:
         raise ValueError(f"water.source must be one of {SOURCES}")
     if source in (None, "none"):
-        LOG.info("permanent-water mask disabled (water.source: none)")
         return None
     if source == "nhd":
-        mask = vector.burn_polygons(nhd_polygons(cfg.get("nhd") or {}, transform, shape, crs, cache_dir),
+        return vector.burn_polygons(nhd_polygons(cfg.get("nhd") or {}, transform, shape, crs, cache_dir),
                                     transform, shape)
-    elif source == "vector":
-        mask = vector_water(cfg, transform, shape, crs)
-    else:
-        mask = file_water(cfg, transform, shape, crs)
-    LOG.info("water layer (%s): %.2f%% of the grid", source, 100 * mask.mean())
+    if source == "vector":
+        return vector_water(cfg, transform, shape, crs)
+    return file_water(cfg, transform, shape, crs)
+
+
+def base_mask(cfg, transform, shape, crs, cache_dir):
+    """Water mask on the analysis grid before any buffer (None when no source is configured).
+
+    ``cfg["extra"]`` lists further sources (each a dict like ``cfg`` itself, e.g.
+    ``{source: file, path: <C-CAP water tiles>}``) whose water is added to the main
+    source's (union).
+    """
+    for c in [cfg] + list(cfg.get("extra") or []):  # validate every source before any download or read
+        src = c.get("source", "nhd")
+        if src in REMOVED_SOURCES:
+            raise ValueError(f"water source {src!r} was removed (C-CAP image service / NAIP / JRC water masking); "
+                             f"use one of {SOURCES} (nhd is the default)")
+        if src is not None and src not in SOURCES:
+            raise ValueError(f"water.source must be one of {SOURCES}")
+    mask = _single_mask(cfg, transform, shape, crs, cache_dir)
+    source = cfg.get("source", "nhd")
+    if mask is not None:
+        LOG.info("water layer (%s): %.2f%% of the grid", source, 100 * mask.mean())
+    for extra in cfg.get("extra") or []:
+        if extra.get("extra"):
+            raise ValueError("water.extra entries cannot have their own 'extra'")
+        add = _single_mask(extra, transform, shape, crs, cache_dir)
+        if add is None:
+            continue
+        new = add if mask is None else add & ~mask
+        LOG.info("water layer (%s%s): %.2f%% of the grid, of which %.2f%% not yet water", extra.get("source"),
+                 f", {Path(str(extra.get('path'))).name}" if extra.get("path") else "", 100 * add.mean(),
+                 100 * new.mean())
+        mask = add.copy() if mask is None else (mask | add)
+    if mask is None:
+        LOG.info("permanent-water mask disabled (water.source: none)")
+        return None
+    if cfg.get("extra"):
+        LOG.info("water mask (all sources): %.2f%% of the grid", 100 * mask.mean())
     return mask
 
 

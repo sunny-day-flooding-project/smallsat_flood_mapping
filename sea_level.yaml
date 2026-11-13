@@ -26,6 +26,8 @@ ancillary:
   cache_dir: ~/.cache/capella_flood
   water:
     source: nhd                 # USGS NHDPlus HR water polygons (no marsh) | vector (your shapefile) | file | none
+    extra:                      # added to the mask: NOAA C-CAP 2021 1 m water (tiles, 1 = water)
+      - {source: file, path: data/2021_ccap_v2_water_nc_J1488422}
   dem: {source: usgs_3dep}      # usgs_3dep (US) | copernicus_glo30 (global) | file (path:) | none
 
 reference:                      # optional; enables agreement metrics and "best" selection
