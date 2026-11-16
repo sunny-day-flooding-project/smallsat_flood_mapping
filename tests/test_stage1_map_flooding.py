@@ -6,7 +6,7 @@ import csv
 # Summary file
 import json
 
-# Array maths
+# Array math
 import numpy as np
 
 # Test framework
@@ -15,8 +15,16 @@ import pytest
 # Configuration files
 import yaml
 
-# Modules under test
-from capella_flood import grid, ndfi, raster, workflow
+# Building blocks under test
+from capella_flood.core import (
+    analysis_grid,
+    flood_index,
+    geotiff_io,
+    sweep_parameters,
+)
+
+# Stage programs under test
+from capella_flood import stage1_map_flooding
 
 # Synthetic data
 from conftest import (
@@ -44,7 +52,7 @@ def _geographic_layer(
     Its values come from a function of UTM (x, y).
     """
     # Scene box
-    lon_min, lat_min, lon_max, lat_max = grid.grid_lonlat_bounds(
+    lon_min, lat_min, lon_max, lat_max = analysis_grid.grid_lonlat_bounds(
         TRANSFORM_1M, SHAPE, 32615
     )
     # Upper-left corner with a margin
@@ -54,13 +62,13 @@ def _geographic_layer(
         int((lon_max - lon0) / step) + 40,
         int((lat0 - lat_min) / step) + 40,
     )
-    # Centres
+    # Centers
     lon, lat = np.meshgrid(
         lon0 + (np.arange(nx) + 0.5) * step,
         lat0 - (np.arange(ny) + 0.5) * step,
     )
     # Their UTM coordinates
-    x, y = grid.latlon_to_utm(lat, lon, 15)
+    x, y = analysis_grid.latlon_to_utm(lat, lon, 15)
     return write_geographic(
         path, value_at(x, y).astype(dtype), lon0, lat0, step, nodata
     )
@@ -132,7 +140,7 @@ def _config(tmp_path, paths, n_pre, water, dem, **overrides):
         ),
     )
     # Apply test-specific settings
-    return workflow._deep_merge(cfg, overrides)
+    return stage1_map_flooding._deep_merge(cfg, overrides)
 
 
 def _truth_on_grid(mask, factor=2):
@@ -166,24 +174,28 @@ def test_expand_sweep_spec():
 
     Covers scalars, lists and inclusive ranges.
     """
-    assert workflow.expand_sweep_spec(1.5) == [1.5]
-    assert workflow.expand_sweep_spec([50, 25, 50]) == [25.0, 50.0]
+    assert sweep_parameters.expand_sweep_spec(1.5) == [1.5]
+    assert sweep_parameters.expand_sweep_spec([50, 25, 50]) == [25.0, 50.0]
     # Exactly 0.8
     assert (
-        workflow.expand_sweep_spec({"start": 0.0, "stop": 2.0, "step": 0.1})[8]
+        sweep_parameters.expand_sweep_spec(
+            {"start": 0.0, "stop": 2.0, "step": 0.1}
+        )[8]
         == 0.8
     )
     # The paper's 21 values
     assert (
         len(
-            workflow.expand_sweep_spec(
+            sweep_parameters.expand_sweep_spec(
                 {"start": 0.0, "stop": 2.0, "step": 0.1}
             )
         )
         == 21
     )
     with pytest.raises(ValueError):
-        workflow.expand_sweep_spec({"start": 2, "stop": 1, "step": 0.1})
+        sweep_parameters.expand_sweep_spec(
+            {"start": 2, "stop": 1, "step": 0.1}
+        )
 
 
 def test_sweep_with_reference_and_ancillary(tmp_path, event):
@@ -198,7 +210,7 @@ def test_sweep_with_reference_and_ancillary(tmp_path, event):
     # YAML on disk, as a user would run it
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(cfg))
     # Run everything
-    summary = workflow.run_workflow(tmp_path / "config.yaml")
+    summary = stage1_map_flooding.run_workflow(tmp_path / "config.yaml")
     # Output folder
     out = tmp_path / "out"
     # Sweep table
@@ -222,21 +234,21 @@ def test_sweep_with_reference_and_ancillary(tmp_path, event):
         and best["ToAgr"] > 85
     )
     # Best flood map
-    fmap = raster.read_raster(summary["outputs"]["flood_map"]).data
+    fmap = geotiff_io.read_raster(summary["outputs"]["flood_map"]).data
     # Truth on the 2 m grid
     truth = _truth_on_grid(scene["flood"])
     # Mapped flood
-    flood = fmap == ndfi.FLOOD
+    flood = fmap == flood_index.FLOOD
     # Precise, complete
     assert (flood & truth).sum() / flood.sum() > 0.9 and (
         flood & truth
     ).sum() / truth.sum() > 0.9
     # River (rows 10-18 m) from the water file
-    assert np.mean(fmap[5:9, :60] == ndfi.PERMANENT_WATER) > 0.95
+    assert np.mean(fmap[5:9, :60] == flood_index.PERMANENT_WATER) > 0.95
     # Steep terrain east of 140 m masked by the DEM file
-    assert np.all(fmap[:, 70:] == ndfi.MASKED)
+    assert np.all(fmap[:, 70:] == flood_index.MASKED)
     # Robustness map
-    freq = raster.read_raster(summary["outputs"]["flood_frequency"]).data
+    freq = geotiff_io.read_raster(summary["outputs"]["flood_frequency"]).data
     # Flood found often
     assert (
         np.nanmin(freq) >= 0
@@ -267,7 +279,7 @@ def test_write_all_maps_and_no_best_without_reference(tmp_path, event):
         outputs={"write_maps": "all"},
     )
     # Run
-    summary = workflow.run_workflow(cfg)
+    summary = stage1_map_flooding.run_workflow(cfg)
     # One map each
     assert (
         len(list((tmp_path / "out" / "maps").glob("flood_r4_k*_a*_s5_w0.tif")))
@@ -280,7 +292,7 @@ def test_write_all_maps_and_no_best_without_reference(tmp_path, event):
         tmp_path / "out_best"
     )
     # Rerun
-    summary = workflow.run_workflow(cfg)
+    summary = stage1_map_flooding.run_workflow(cfg)
     # Explained
     assert "flood_map" not in summary["outputs"] and any(
         "no reference" in w for w in summary["warnings"]
@@ -312,14 +324,14 @@ def test_single_pre_scan_single_combination_linear_mode(tmp_path):
         ancillary={"water": {"source": "none"}, "dem": {"source": "none"}},
     )
     # Run
-    summary = workflow.run_workflow(cfg)
+    summary = stage1_map_flooding.run_workflow(cfg)
     # The single map
-    fmap = raster.read_raster(summary["outputs"]["flood_map"]).data
+    fmap = geotiff_io.read_raster(summary["outputs"]["flood_map"]).data
     # Truth on the grid
     truth = _truth_on_grid(scene["flood"])
     assert (
         summary["n_combinations"] == 1
-        and ((fmap == ndfi.FLOOD) & truth).sum() / truth.sum() > 0.8
+        and ((fmap == flood_index.FLOOD) & truth).sum() / truth.sum() > 0.8
     )
 
 
@@ -338,7 +350,7 @@ def test_missing_inputs_fail_fast(tmp_path, event):
         },
     )
     with pytest.raises(FileNotFoundError) as err:
-        workflow.run_workflow(cfg)
+        stage1_map_flooding.run_workflow(cfg)
     # Both listed
     assert "water.tif" in str(err.value) and "dem.tif" in str(err.value)
 
@@ -351,11 +363,11 @@ def test_example_config_parses(tmp_path):
     # Output file
     path = tmp_path / "example.yaml"
     # CLI writes the template
-    assert workflow.main([str(path), "--example"]) == 0
+    assert stage1_map_flooding.main([str(path), "--example"]) == 0
     # Parse with defaults
-    cfg = workflow.load_config(path)
+    cfg = stage1_map_flooding.load_config(path)
     # Expanded sweep
-    values = workflow.expand_sweep(cfg)
+    values = stage1_map_flooding.expand_sweep(cfg)
     # Documented values
     assert (
         values["focal_radius_m"] == [25.0, 50.0, 75.0]
@@ -394,21 +406,21 @@ def test_run_log_has_timestamped_steps_and_is_closed(tmp_path, event):
         sweep={"focal_radius_m": 4},
     )
     # Run
-    workflow.run_workflow(cfg)
+    stage1_map_flooding.run_workflow(cfg)
     # Log contents
     lines = (tmp_path / "out" / "run.log").read_text().splitlines()
     # Format
     stamp = re.compile(
         r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \| "
-        r"(INFO|WARNING|ERROR|DEBUG) +\| capella_flood\."
+        r"(INFO|WARNING|ERROR|DEBUG) +\| (stage\w+|core\.\w+) +\| "
     )
     # Every line timestamped and attributed
     assert lines and all(stamp.match(line) for line in lines)
     # Whole log
     text = "\n".join(lines)
     # Every step starts and finishes
-    for i in range(1, workflow.N_STEPS + 1):
-        assert f"[{i}/{workflow.N_STEPS}] done in" in text
+    for i in range(1, stage1_map_flooding.N_STEPS + 1):
+        assert f"[{i}/{stage1_map_flooding.N_STEPS}] done in" in text
     # Helpful summary lines
     assert "best combination by ToAgr" in text and "finished in" in text
     # Ancillary statistics from other modules
@@ -441,7 +453,7 @@ def test_failures_are_logged_with_the_reason(tmp_path, event):
         ancillary={"water": {"source": "none"}, "dem": {"source": "none"}},
     )
     with pytest.raises(ValueError, match="scale_factor"):
-        workflow.run_workflow(cfg)
+        stage1_map_flooding.run_workflow(cfg)
     # Log of the failed run
     log = (tmp_path / "o" / "run.log").read_text()
     assert (
@@ -451,10 +463,10 @@ def test_failures_are_logged_with_the_reason(tmp_path, event):
 
 
 def test_command_line_logs_every_step(tmp_path, event):
-    """The workflow command line logs its steps.
+    """The stage 1 command line logs its steps.
 
-    ``python -m capella_flood.workflow`` runs the module as __main__ and logs
-    to the console and run.log.
+    ``python -m capella_flood.stage1_map_flooding`` runs the module as
+    __main__ and logs to the console and run.log.
     """
     # Run the real command line
     import subprocess
@@ -474,7 +486,7 @@ def test_command_line_logs_every_step(tmp_path, event):
         [
             sys.executable,
             "-m",
-            "capella_flood.workflow",
+            "capella_flood.stage1_map_flooding",
             str(tmp_path / "cli.yaml"),
         ],
         # Real CLI
@@ -487,7 +499,7 @@ def test_command_line_logs_every_step(tmp_path, event):
     # Console and file
     for text in (proc.stderr, (tmp_path / "out" / "run.log").read_text()):
         assert (
-            "capella_flood.workflow" in text
+            "stage1_map_flooding" in text
             and "[1/8] Reading scan headers" in text
             and "finished in" in text
         )
@@ -521,7 +533,7 @@ def test_normalization_removes_a_calibration_offset(tmp_path):
             sweep={"focal_radius_m": 4, "water_buffer_m": 0},
         )
         # Run
-        summary = workflow.run_workflow(cfg)
+        summary = stage1_map_flooding.run_workflow(cfg)
         # Best IoU over the k / area sweep
         results[enabled] = summary["best"]["ToAgr"]
         # Estimate and log
@@ -549,11 +561,11 @@ def test_removed_water_options_fail_with_a_clear_message(tmp_path, event):
         tmp_path, paths, 2, water, dem, ancillary={"water": {"source": "auto"}}
     )
     with pytest.raises(ValueError, match="were removed"):
-        workflow.run_workflow(cfg)
+        stage1_map_flooding.run_workflow(cfg)
     cfg = _config(tmp_path, paths, 2, water, dem)
     cfg["sweep"] = {"water_min_months": 4}
     with pytest.raises(ValueError, match="water_buffer_m"):
-        workflow.run_workflow(cfg)
+        stage1_map_flooding.run_workflow(cfg)
 
 
 def test_buffered_water_mask_is_applied(tmp_path, event):
@@ -577,16 +589,16 @@ def test_buffered_water_mask_is_applied(tmp_path, event):
         },
         outputs={"write_maps": "all"},
     )
-    workflow.run_workflow(cfg)
+    stage1_map_flooding.run_workflow(cfg)
     maps = {
-        b: raster.read_raster(
+        b: geotiff_io.read_raster(
             next((tmp_path / "out" / "maps").glob(f"flood_*_w{b}.tif"))
         ).data
         for b in (0, 6)
     }
     # Flat western part
     n0, n6 = (
-        np.count_nonzero(maps[b][:, :60] == ndfi.PERMANENT_WATER)
+        np.count_nonzero(maps[b][:, :60] == flood_index.PERMANENT_WATER)
         for b in (0, 6)
     )
     # 6 m = 3 px on a 2 m grid, on both banks of the river

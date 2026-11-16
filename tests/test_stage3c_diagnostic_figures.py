@@ -10,20 +10,36 @@ import csv
 # Sweep summary
 import json
 
-# Array maths
+# Array math
 import numpy as np
 
 # Test framework
 import pytest
 
-# Modules under test
-from capella_flood import diagnostics, ndfi, overlap, raster, workflow
+# Building blocks under test
+from capella_flood.core import (
+    flood_index,
+    geotiff_io,
+    scored_maps,
+    statistics,
+    sweep_parameters,
+)
+
+# Stage programs under test
+from capella_flood import stage2_score_maps, stage3c_diagnostic_figures
 
 # Raster types
-from capella_flood.raster import Raster, TiffCRS, build_epsg_geokeys
+from capella_flood.core.geotiff_io import Raster, TiffCRS, build_epsg_geokeys
 
 # Synthetic grid helpers
-from test_overlap import EPSG, SHAPE, T, box, write_map, write_shapefile
+from test_stage2_score_maps import (
+    EPSG,
+    SHAPE,
+    T,
+    box,
+    write_map,
+    write_shapefile,
+)
 
 
 def test_auc_known_cases(rng):
@@ -31,12 +47,12 @@ def test_auc_known_cases(rng):
 
     Identical distributions give 0.5.
     """
-    assert diagnostics.roc_auc([3, 4, 5], [0, 1, 2]) == 1.0
-    assert diagnostics.roc_auc([3, 4, 5], [0, 1, 2], direction="low") == 0.0
+    assert statistics.roc_auc([3, 4, 5], [0, 1, 2]) == 1.0
+    assert statistics.roc_auc([3, 4, 5], [0, 1, 2], direction="low") == 0.0
     a, b = rng.normal(size=20000), rng.normal(size=20000)
-    assert diagnostics.roc_auc(a, b) == pytest.approx(0.5, abs=0.01)
+    assert statistics.roc_auc(a, b) == pytest.approx(0.5, abs=0.01)
     # Phi(1 / sqrt(2))
-    assert diagnostics.roc_auc(a + 1, b) == pytest.approx(0.76, abs=0.01)
+    assert statistics.roc_auc(a + 1, b) == pytest.approx(0.76, abs=0.01)
 
 
 def test_firth_logistic_fit_finite_under_separation_close_to_mle():
@@ -45,7 +61,7 @@ def test_firth_logistic_fit_finite_under_separation_close_to_mle():
     Overlapping data: near the MLE.
     """
     x = np.array([1.0, 1.2, 1.4, 2.0, 2.2, 2.4])
-    beta = diagnostics.firth_logistic_fit(
+    beta = statistics.firth_logistic_fit(
         x, np.array([0, 0, 0, 20, 20, 20]), np.full(6, 20)
     )
     assert np.all(np.isfinite(beta)) and beta[1] > 0
@@ -54,7 +70,7 @@ def test_firth_logistic_fit_finite_under_separation_close_to_mle():
     rng = np.random.default_rng(1)
     xs = rng.uniform(-2, 2, 400)
     ys = (rng.random(400) < 1 / (1 + np.exp(-(0.5 + 1.5 * xs)))).astype(float)
-    b = diagnostics.firth_logistic_fit(xs, ys, np.ones(400))
+    b = statistics.firth_logistic_fit(xs, ys, np.ones(400))
     assert b == pytest.approx([0.5, 1.5], abs=0.35)
 
 
@@ -62,7 +78,7 @@ def test_firth_logistic_fit_finite_under_separation_close_to_mle():
 def sweep(tmp_path):
     """Build a scored sweep folder.
 
-    It holds maps, intermediates and a summary, scored by the overlap step.
+    It holds maps, intermediates and a summary, scored by stage 2.
     """
     pytest.importorskip("matplotlib")
     crs = TiffCRS(build_epsg_geokeys(EPSG))
@@ -91,7 +107,7 @@ def sweep(tmp_path):
         ("ndfi_norm_r2.tif", index + rng.normal(0, 0.1, SHAPE)),
         ("mean_before.tif", np.full(SHAPE, 0.1)),
     ):
-        raster.write_raster(
+        geotiff_io.write_raster(
             run / name,
             Raster(data.astype(np.float32), T, crs, float("nan")),
             backend="tifffile",
@@ -102,8 +118,10 @@ def sweep(tmp_path):
     rows = []
     for k in (0.0, 0.5, 1.0, 1.5, 2.0):
         thr = 0.4 + 0.1 * k
-        data = np.where(index > thr, ndfi.FLOOD, ndfi.DRY).astype(np.uint8)
-        data[190:, :] = ndfi.PERMANENT_WATER
+        data = np.where(
+            index > thr, flood_index.FLOOD, flood_index.DRY
+        ).astype(np.uint8)
+        data[190:, :] = flood_index.PERMANENT_WATER
         params = dict(
             focal_radius_m=5.0,
             max_slope_deg=5.0,
@@ -112,7 +130,9 @@ def sweep(tmp_path):
             min_area_m2=10.0,
         )
         write_map(
-            run / "maps" / f"flood_{workflow.combination_tag(params)}.tif",
+            run
+            / "maps"
+            / f"flood_{sweep_parameters.combination_tag(params)}.tif",
             data,
         )
         rows.append(
@@ -122,7 +142,7 @@ def sweep(tmp_path):
         w = csv.DictWriter(fh, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
-    overlap.score_and_rank_maps(
+    stage2_score_maps.score_and_rank_maps(
         [str(run)], [str(roads), str(yards)], area="scene"
     )
     return run / "overlap"
@@ -133,11 +153,11 @@ def test_bootstrap_ranking_bookkeeping(sweep):
 
     Ranks start at 1; the same seed gives the same result.
     """
-    ctx = diagnostics.DiagnosticsContext(sweep)
-    a = diagnostics.bootstrap_ranking(
+    ctx = scored_maps.ScoredRun(sweep)
+    a = stage3c_diagnostic_figures.bootstrap_ranking(
         ctx, "combined", 1.0, np.random.default_rng(3), n_boot=150
     )
-    b = diagnostics.bootstrap_ranking(
+    b = stage3c_diagnostic_figures.bootstrap_ranking(
         ctx, "combined", 1.0, np.random.default_rng(3), n_boot=150
     )
     assert a["winners"].shape == (150,) and np.array_equal(
@@ -155,7 +175,7 @@ def test_all_four_figures(sweep):
 
     The clearly flooded road separates best.
     """
-    written = diagnostics.make_figures(
+    written = stage3c_diagnostic_figures.make_figures(
         sweep, top=3, n_boot=100, weights=(1.0, 3.0), formats=("png",)
     )
     assert set(written) == {

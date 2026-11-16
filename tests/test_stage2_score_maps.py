@@ -9,17 +9,27 @@ import csv
 # Shapefile writer
 import struct
 
-# Array maths
+# Array math
 import numpy as np
 
 # Test framework
 import pytest
 
-# Modules under test
-from capella_flood import grid, ndfi, overlap, raster, vector, workflow
+# Building blocks under test
+from capella_flood.core import (
+    analysis_grid,
+    flood_index,
+    geotiff_io,
+    observation_scoring,
+    shapefile_io,
+    sweep_parameters,
+)
+
+# Stage programs under test
+from capella_flood import stage2_score_maps
 
 # Raster types
-from capella_flood.raster import Raster, TiffCRS, build_epsg_geokeys
+from capella_flood.core.geotiff_io import Raster, TiffCRS, build_epsg_geokeys
 
 # UTM 18N
 EPSG = 32618
@@ -49,7 +59,7 @@ WEBMERC_WKT = (
 GEO_WKT = (
     'GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,'
     '298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",'
-    '0.0174532925199433]]'
+    "0.0174532925199433]]"
 )
 
 
@@ -99,7 +109,7 @@ def write_shapefile(path, features, kind="polygon", wkt=UTM_WKT):
 
 
 def box(c0, r0, c1, r1, transform=T):
-    """Ring (UTM metres) of the pixel block rows r0:r1, cols c0:c1."""
+    """Ring (UTM meters) of the pixel block rows r0:r1, cols c0:c1."""
 
     def x(c):
         """Return the map x of column edge ``c``."""
@@ -116,13 +126,13 @@ def box(c0, r0, c1, r1, transform=T):
 
 def write_map(path, data):
     """Write a uint8 flood map like the workflow does."""
-    raster.write_raster(
+    geotiff_io.write_raster(
         path,
         Raster(
             data.astype(np.uint8),
             T,
             TiffCRS(build_epsg_geokeys(EPSG)),
-            ndfi.MASKED,
+            flood_index.MASKED,
         ),
         backend="tifffile",
     )
@@ -133,19 +143,19 @@ def write_map(path, data):
 # vector
 # --------------------------------------------------------------------------
 def test_prj_detection():
-    """ESRI WKT strings are recognised as UTM, Web Mercator or geographic."""
-    assert vector.crs_from_prj(UTM_WKT) == {
+    """ESRI WKT strings are recognized as UTM, Web Mercator or geographic."""
+    assert shapefile_io.crs_from_prj(UTM_WKT) == {
         "kind": "utm",
         "zone": 18,
         "south": False,
         "wkt": UTM_WKT,
     }
-    assert vector.crs_from_prj(WEBMERC_WKT)["kind"] == "web_mercator"
-    assert vector.crs_from_prj(GEO_WKT)["kind"] == "geographic"
+    assert shapefile_io.crs_from_prj(WEBMERC_WKT)["kind"] == "web_mercator"
+    assert shapefile_io.crs_from_prj(GEO_WKT)["kind"] == "geographic"
     assert (
-        vector.crs_from_prj(
+        shapefile_io.crs_from_prj(
             'PROJCS["NAD_1983_StatePlane_North_Carolina_FIPS_3200_Feet",'
-            'GEOGCS[]]'
+            "GEOGCS[]]"
         )["kind"]
         == "other"
     )
@@ -161,7 +171,7 @@ def test_read_shapefile_roundtrip(tmp_path):
     write_shapefile(
         tmp_path / "poly" / "Obs.shp", [[outer, hole], [box(50, 50, 60, 60)]]
     )
-    ly = vector.read_shapefile(tmp_path / "poly")
+    ly = shapefile_io.read_shapefile(tmp_path / "poly")
     assert (
         ly.name == "Obs"
         and ly.kind == "polygon"
@@ -175,7 +185,7 @@ def test_read_shapefile_roundtrip(tmp_path):
         kind="point",
         wkt=GEO_WKT,
     )
-    pts = vector.read_shapefile(tmp_path / "pts.shp")
+    pts = shapefile_io.read_shapefile(tmp_path / "pts.shp")
     assert (
         pts.kind == "point"
         and pts.crs["kind"] == "geographic"
@@ -189,25 +199,27 @@ def test_web_mercator_and_geographic_to_utm():
     Both agree with a direct projection.
     """
     lat, lon = np.array([34.86, 34.87]), np.array([-76.39, -76.38])
-    e, n = grid.latlon_to_utm(lat, lon, 18)
+    e, n = analysis_grid.latlon_to_utm(lat, lon, 18)
     wm = np.column_stack(
         [
-            np.radians(lon) * vector.WEB_MERCATOR_R,
+            np.radians(lon) * shapefile_io.WEB_MERCATOR_R,
             # Forward Mercator
-            vector.WEB_MERCATOR_R
+            shapefile_io.WEB_MERCATOR_R
             * np.log(np.tan(np.pi / 4 + np.radians(lat) / 2)),
         ]
     )
     np.testing.assert_allclose(
-        vector.transform_to_grid_crs(
-            wm, vector.crs_from_prj(WEBMERC_WKT), EPSG
+        shapefile_io.transform_to_grid_crs(
+            wm, shapefile_io.crs_from_prj(WEBMERC_WKT), EPSG
         ),
         np.column_stack([e, n]),
         atol=1e-6,
     )
     np.testing.assert_allclose(
-        vector.transform_to_grid_crs(
-            np.column_stack([lon, lat]), vector.crs_from_prj(GEO_WKT), EPSG
+        shapefile_io.transform_to_grid_crs(
+            np.column_stack([lon, lat]),
+            shapefile_io.crs_from_prj(GEO_WKT),
+            EPSG,
         ),
         np.column_stack([e, n]),
         atol=1e-6,
@@ -216,8 +228,8 @@ def test_web_mercator_and_geographic_to_utm():
     pyproj = pytest.importorskip("pyproj")
     tr = pyproj.Transformer.from_crs(3857, EPSG, always_xy=True)
     np.testing.assert_allclose(
-        vector.transform_to_grid_crs(
-            wm, vector.crs_from_prj(WEBMERC_WKT), EPSG
+        shapefile_io.transform_to_grid_crs(
+            wm, shapefile_io.crs_from_prj(WEBMERC_WKT), EPSG
         ),
         np.column_stack(tr.transform(wm[:, 0], wm[:, 1])),
         atol=0.01,
@@ -225,11 +237,11 @@ def test_web_mercator_and_geographic_to_utm():
 
 
 def test_rasterize_layer_hole_tiny_polygon_and_points(tmp_path):
-    """Pixel-centre fill respects holes.
+    """Pixel-center fill respects holes.
 
     Sub-pixel polygons keep their vertex pixel; points become discs.
     """
-    # Inside pixel (80, 80), misses its centre (80.5)
+    # Inside pixel (80, 80), misses its center (80.5)
     tiny = box(80.6, 80.6, 80.9, 80.9)
     write_shapefile(
         tmp_path / "p.shp",
@@ -239,8 +251,8 @@ def test_rasterize_layer_hole_tiny_polygon_and_points(tmp_path):
             [box(-50, -50, -40, -40)],
         ],
     )
-    fid, idx, info = vector.rasterize_layer(
-        vector.read_shapefile(tmp_path / "p.shp"), T, SHAPE, EPSG
+    fid, idx, info = shapefile_io.rasterize_layer(
+        shapefile_io.read_shapefile(tmp_path / "p.shp"), T, SHAPE, EPSG
     )
     # Square minus hole
     assert np.count_nonzero(fid == 0) == 20 * 20 - 5 * 5
@@ -251,14 +263,14 @@ def test_rasterize_layer_hole_tiny_polygon_and_points(tmp_path):
     write_shapefile(
         tmp_path / "pt.shp", [(X0 + 100.5, Y0 - 100.5)], kind="point"
     )
-    fid, idx, _ = vector.rasterize_layer(
-        vector.read_shapefile(tmp_path / "pt.shp"),
+    fid, idx, _ = shapefile_io.rasterize_layer(
+        shapefile_io.read_shapefile(tmp_path / "pt.shp"),
         T,
         SHAPE,
         EPSG,
         point_buffer_m=3.0,
     )
-    # Pixel centres within 3 px of a pixel centre
+    # Pixel centers within 3 px of a pixel center
     assert len(idx) == 29
 
 
@@ -302,11 +314,15 @@ def sweep(tmp_path):
             k=k,
             min_area_m2=10.0,
         )
-        data = np.where(flood, ndfi.FLOOD, ndfi.DRY).astype(np.uint8)
+        data = np.where(flood, flood_index.FLOOD, flood_index.DRY).astype(
+            np.uint8
+        )
         # Masked strip
-        data[190:, :] = ndfi.MASKED
+        data[190:, :] = flood_index.MASKED
         write_map(
-            out / "maps" / f"flood_{workflow.combination_tag(params)}.tif",
+            out
+            / "maps"
+            / f"flood_{sweep_parameters.combination_tag(params)}.tif",
             data,
         )
         rows.append(
@@ -325,7 +341,7 @@ def test_rankings_per_layer_and_combined(sweep):
     Together, the map flooding both wins.
     """
     out, roads, yards = sweep
-    s = overlap.score_and_rank_maps(
+    s = stage2_score_maps.score_and_rank_maps(
         [str(out)], [str(roads), str(yards)], top=3, area="scene", jobs=2
     )
     best = {name: rows[0]["k"] for name, rows in s["rankings"].items()}
@@ -359,7 +375,7 @@ def test_rankings_per_layer_and_combined(sweep):
     assert (out / "overlap" / "top_Roads.csv").exists() and (
         out / "overlap" / "top_combined.csv"
     ).exists()
-    obs = raster.read_raster(out / "overlap" / "observations.tif").data
+    obs = geotiff_io.read_raster(out / "overlap" / "observations.tif").data
     # Roads, yards, background
     assert obs[25, 30] == 2 and obs[120, 40] == 3 and obs[5, 5] == 1
 
@@ -372,9 +388,9 @@ def test_mean_combine_bbox_area_and_partial_feature_hits(sweep, tmp_path):
     out, roads, yards = sweep
     half = np.zeros(SHAPE, np.uint8)
     # Only the first road polygon
-    half[20:30, 20:40] = ndfi.FLOOD
+    half[20:30, 20:40] = flood_index.FLOOD
     write_map(tmp_path / "single" / "flood_custom.tif", half)
-    s = overlap.score_and_rank_maps(
+    s = stage2_score_maps.score_and_rank_maps(
         [str(tmp_path / "single")],
         [str(roads), str(yards)],
         names=["road", "yard"],
@@ -401,11 +417,11 @@ def test_mean_combine_bbox_area_and_partial_feature_hits(sweep, tmp_path):
 def test_command_line(sweep, capsys):
     """The overlap command line writes tables and logs rankings.
 
-    Runs ``python -m capella_flood.overlap``.
+    Runs ``python -m capella_flood.stage2_score_maps``.
     """
     out, roads, yards = sweep
     assert (
-        overlap.main(
+        stage2_score_maps.main(
             [
                 str(out),
                 "-s",
@@ -437,14 +453,16 @@ def test_errors(tmp_path, sweep):
     out, roads, _ = sweep
     with pytest.raises(FileNotFoundError, match="write_maps: all"):
         # Folder without maps
-        overlap.find_flood_maps([str(tmp_path)])
+        stage2_score_maps.find_flood_maps([str(tmp_path)])
     far = write_shapefile(
         tmp_path / "far.shp", [[box(5000, 5000, 5010, 5010)]]
     )
     with pytest.raises(ValueError, match="overlap the flood maps"):
-        overlap.score_and_rank_maps([str(out)], [str(far)])
+        stage2_score_maps.score_and_rank_maps([str(out)], [str(far)])
     with pytest.raises(ValueError, match="rank_by"):
-        overlap.score_and_rank_maps([str(out)], [str(roads)], rank_by="nope")
+        stage2_score_maps.score_and_rank_maps(
+            [str(out)], [str(roads)], rank_by="nope"
+        )
 
 
 # --------------------------------------------------------------------------
@@ -453,7 +471,7 @@ def test_errors(tmp_path, sweep):
 def test_puddle_definition():
     """Patches touching an observation or permanent water are not puddles.
 
-    Diagonal neighbours join patches.
+    Diagonal neighbors join patches.
     """
     flood = np.zeros((50, 50), bool)
     observed = np.zeros_like(flood)
@@ -470,7 +488,9 @@ def test_puddle_definition():
     flood[2:4, 30:32] = True
     land = ~observed & ~water
     # 10 m pixels
-    s = overlap.puddle_stats(flood, water, observed, land, pixel_area=100.0)
+    s = observation_scoring.puddle_stats(
+        flood, water, observed, land, pixel_area=100.0
+    )
     assert s["puddles"] == 2
     assert s["puddles_per_km2"] == pytest.approx(2 / (land.sum() * 100 / 1e6))
     assert s["puddle_area_pct"] == pytest.approx(100 * 6 / land.sum())
@@ -488,16 +508,16 @@ def _speckled_sweep(tmp_path):
     yards = write_shapefile(tmp_path / "Yards.shp", [[box(20, 100, 60, 140)]])
     clean = np.zeros(SHAPE, np.uint8)
     # Misses the second road
-    clean[20:30, 20:40] = clean[100:140, 20:60] = ndfi.FLOOD
+    clean[20:30, 20:40] = clean[100:140, 20:60] = flood_index.FLOOD
     speckled = clean.copy()
     # Finds every observation...
-    speckled[20:30, 60:80] = ndfi.FLOOD
+    speckled[20:30, 60:80] = flood_index.FLOOD
     # ...plus 50 isolated 2 x 2 specks on land
     for i in range(50):
         r, c = 150 + 4 * (i // 10), 100 + 4 * (i % 10)
-        speckled[r : r + 2, c : c + 2] = ndfi.FLOOD
+        speckled[r : r + 2, c : c + 2] = flood_index.FLOOD
     # Everything: no isolated puddles at all
-    flooded = np.full(SHAPE, ndfi.FLOOD, np.uint8)
+    flooded = np.full(SHAPE, flood_index.FLOOD, np.uint8)
     out = tmp_path / "run"
     for k, data in ((1.0, clean), (2.0, speckled), (0.0, flooded)):
         params = dict(
@@ -508,19 +528,21 @@ def _speckled_sweep(tmp_path):
             min_area_m2=4.0,
         )
         write_map(
-            out / "maps" / f"flood_{workflow.combination_tag(params)}.tif",
+            out
+            / "maps"
+            / f"flood_{sweep_parameters.combination_tag(params)}.tif",
             data,
         )
     return out, [str(roads), str(yards)]
 
 
-def test_false_alarm_weight_and_front_never_favour_over_flooding(tmp_path):
+def test_false_alarm_weight_and_front_never_favor_over_flooding(tmp_path):
     """The flood-everything map has no puddles but never wins.
 
     W trades the clean and the speckled map.
     """
     out, shps = _speckled_sweep(tmp_path)
-    s = overlap.score_and_rank_maps(
+    s = stage2_score_maps.score_and_rank_maps(
         [str(out)], shps, area="scene", out_dir=tmp_path / "w1"
     )
     table = {
@@ -547,7 +569,7 @@ def test_false_alarm_weight_and_front_never_favour_over_flooding(tmp_path):
     assert float(front[1]["weight_min"]) == 0 and float(
         front[1]["weight_max"]
     ) == pytest.approx(switch)
-    strict = overlap.score_and_rank_maps(
+    strict = stage2_score_maps.score_and_rank_maps(
         [str(out)],
         shps,
         area="scene",
@@ -559,20 +581,20 @@ def test_false_alarm_weight_and_front_never_favour_over_flooding(tmp_path):
         and "score_combined" in strict["rankings"]["combined"][0]
     )
     with pytest.raises(ValueError, match="rank_by='TSS'"):
-        overlap.score_and_rank_maps(
+        stage2_score_maps.score_and_rank_maps(
             [str(out)], shps, rank_by="F1", false_alarm_weight=2
         )
 
 
 def test_winning_weight_ranges_skip_points_below_the_hull():
-    """A front point below its neighbours' chord never wins.
+    """A front point below its neighbors' chord never wins.
 
     No false-alarm weight selects it.
     """
     # (55 at FA 2) lies below the line from (1, 50) to (3, 90)
     pts = [(0, 0), (1, 50), (2, 55), (3, 90)]
     front = [dict(fa=x, hit=y) for x, y in pts]
-    w = overlap.winning_weight_ranges(front, "hit", "fa")
+    w = observation_scoring.winning_weight_ranges(front, "hit", "fa")
     assert (
         w[0] == (50.0, float("inf"))
         and w[1] == (20.0, 50.0)
@@ -595,15 +617,17 @@ def test_maps_missing_from_the_sweep_table_are_skipped(sweep):
         min_area_m2=10.0,
     )
     write_map(
-        out / "maps" / f"flood_{workflow.combination_tag(stale)}.tif",
+        out / "maps" / f"flood_{sweep_parameters.combination_tag(stale)}.tif",
         np.zeros(SHAPE, np.uint8),
     )
-    s = overlap.score_and_rank_maps([str(out)], [str(roads)], area="scene")
+    s = stage2_score_maps.score_and_rank_maps(
+        [str(out)], [str(roads)], area="scene"
+    )
     assert (
         s["n_maps"] == 5
         and "earlier run" in (out / "overlap" / "overlap.log").read_text()
     )
-    s = overlap.score_and_rank_maps(
+    s = stage2_score_maps.score_and_rank_maps(
         [str(out)], [str(roads)], area="scene", include_unlisted=True
     )
     assert s["n_maps"] == 6
@@ -616,19 +640,21 @@ def test_permanent_water_is_not_background(tmp_path):
     """
     roads = write_shapefile(tmp_path / "Roads.shp", [[box(20, 20, 40, 30)]])
     dry = np.zeros(SHAPE, np.uint8)
-    dry[20:30, 20:40] = ndfi.FLOOD
+    dry[20:30, 20:40] = flood_index.FLOOD
     # 100 px false alarm on land
-    dry[150:160, 150:160] = ndfi.FLOOD
+    dry[150:160, 150:160] = flood_index.FLOOD
     wet = dry.copy()
     # Half the scene is water
     wet[:, 100:] = np.where(
-        wet[:, 100:] == ndfi.FLOOD, ndfi.FLOOD, ndfi.PERMANENT_WATER
+        wet[:, 100:] == flood_index.FLOOD,
+        flood_index.FLOOD,
+        flood_index.PERMANENT_WATER,
     )
     write_map(tmp_path / "a" / "flood_dry.tif", dry)
     write_map(tmp_path / "b" / "flood_wet.tif", wet)
     fa = {}
     for name in ("a", "b"):
-        overlap.score_and_rank_maps(
+        stage2_score_maps.score_and_rank_maps(
             [str(tmp_path / name)], [str(roads)], area="scene"
         )
         fa[name] = next(
@@ -646,7 +672,7 @@ def test_permanent_water_is_not_background(tmp_path):
 def test_map_file_names_in_every_table(sweep):
     """Each CSV starts with the map's file name so maps are easy to open."""
     out, roads, yards = sweep
-    overlap.score_and_rank_maps(
+    stage2_score_maps.score_and_rank_maps(
         [str(out)], [str(roads), str(yards)], top=2, area="scene"
     )
     for name in (

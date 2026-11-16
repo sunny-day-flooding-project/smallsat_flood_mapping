@@ -1,12 +1,12 @@
-r"""Land cover of mapped flooding and radar cross-sections of roads.
+r"""Stage 3d: figures 11-12, land cover of flooding and road profiles.
 
 Where this fits
 ---------------
-Stage 3, figures 11-12. Run after :mod:`capella_flood.overlap`; it
+Run after stage 2 (``stage2_score_maps``); it
 combines a scored sweep with NOAA C-CAP land cover / impervious rasters
 and road centerlines::
 
-    python -m capella_flood.landcover results/event1/overlap \
+    python -m capella_flood.stage3d_landcover_figures results/event1/overlap \
         --landcover data/2021_CCAP_J1488423 \
         --impervious data/2021_ccap_v2_impervious_nc_J1488424 \
         --centerlines data/CarteretGIS.CARTERET.Centerlines
@@ -45,7 +45,7 @@ Figure 12, ``fig12_road_cross_section``
     NDFI) and how often the best map flags each distance.
 
 Coordinates: the grid is WGS84 / UTM; NAD83 / UTM rasters are sampled with
-the built-in projection (nearest neighbour at the grid pixel centres,
+the built-in projection (nearest neighbor at the grid pixel centers,
 NAD83 taken as WGS84); centerlines in other CRSs (e.g. State Plane) need
 ``pyproj``.
 """
@@ -64,17 +64,18 @@ import math
 # Filesystem paths.
 from pathlib import Path
 
-# Array maths.
+# Array math.
 import numpy as np
 # Distances to the centerlines.
 from scipy import ndimage
 
-# Shared pieces of the other stages.
-from . import (consensus, diagnostics, ndfi, raster, sensitivity, vector,
-               water, workflow)
+# Building blocks used here (see capella_flood/core).
+from .core import (flood_index, geotiff_io, permanent_water, plot_style,
+                   run_logging, scored_maps, shapefile_io, statistics)
+
 
 # Explicit logger name: __name__ is "__main__" under "python -m".
-LOG = logging.getLogger("capella_flood.landcover")
+LOG = logging.getLogger("capella_flood.stage3d_landcover_figures")
 
 # Land-cover categories as (code, label), in priority order.
 CATEGORIES = (
@@ -92,11 +93,11 @@ CATEGORIES = (
 # C-CAP classes that make up categories 4-9.
 CCAP_GROUPS = {4: (15, 18), 5: (13, 14, 16, 17, 22, 23), 6: (2, 3, 4, 5),
                7: (6, 7, 8), 8: (9, 10, 11, 12), 9: (19, 20)}
-# One colour per weight W (categorical slots 1-3).
-SERIES_COLORS = sensitivity.LAYER_COLORS
+# One color per weight W (categorical slots 1-3).
+SERIES_COLORS = plot_style.LAYER_COLORS
 # Cross-section groups.
-FLOODED_COLOR = sensitivity.LAYER_COLORS[0]
-CONTROL_COLOR = sensitivity.MUTED
+FLOODED_COLOR = plot_style.LAYER_COLORS[0]
+CONTROL_COLOR = plot_style.MUTED
 
 
 # --------------------------------------------------------------------------
@@ -119,21 +120,23 @@ def read_centerlines(path, grid_epsg):
     -------
     list of list of numpy.ndarray
         One single-part feature per line part, as expected by
-        :func:`vector.burn_lines`.
+        :func:`shapefile_io.burn_lines`.
 
     Raises
     ------
     ValueError
         If the shapefile does not hold polylines.
     """
-    ly = vector.read_shapefile(path)
+    ly = shapefile_io.read_shapefile(path)
     if ly.kind != "line":
         raise ValueError(f"{path}: expected road centerlines (polylines), "
                          f"found {ly.kind}")
     # Every part of every feature.
     parts = [p for f in ly.features for p in f]
     # Project all vertices at once, then split back into parts.
-    allxy = vector.transform_to_grid_crs(np.vstack(parts), ly.crs, grid_epsg)
+    allxy = shapefile_io.transform_to_grid_crs(
+        np.vstack(parts), ly.crs, grid_epsg
+    )
     cut = np.cumsum([len(p) for p in parts])[:-1]
     return [[p] for p in np.split(allxy, cut)]
 
@@ -159,7 +162,7 @@ def distance_to_mask(mask, max_d, pixel, chunk_rows=1024):
     Returns
     -------
     numpy.ndarray of float32
-        Distances in metres.
+        Distances in meters.
     """
     # Rows of context needed above and below each chunk.
     halo = int(math.ceil(max_d / pixel)) + 1
@@ -239,7 +242,7 @@ def flood_by_category(cat, codes, observed, region, pixel_area):
     region : numpy.ndarray of bool
         Pixels to summarize.
     pixel_area : float
-        Square metres per pixel.
+        Square meters per pixel.
 
     Returns
     -------
@@ -250,9 +253,9 @@ def flood_by_category(cat, codes, observed, region, pixel_area):
         as flood) and ``share_pct`` (share of all flood of that kind).
     """
     # Evaluated land in the region, and mapped flood.
-    valid = (region & (codes != ndfi.MASKED)
-             & (codes != ndfi.PERMANENT_WATER))
-    flood = codes == ndfi.FLOOD
+    valid = (region & (codes != flood_index.MASKED)
+             & (codes != flood_index.PERMANENT_WATER))
+    flood = codes == flood_index.FLOOD
     rows = []
     for where, m in (("unreported", valid & ~observed),
                      ("reported", valid & observed)):
@@ -309,7 +312,7 @@ def fig_unreported(results, weights):
                 yy = y + (len(weights) - 1) / 2 * bar_h - wi * bar_h
                 ax.barh(yy, np.nan_to_num(v), height=bar_h * 0.86,
                         color=SERIES_COLORS[wi % 3],
-                        edgecolor=sensitivity.SURFACE, linewidth=0.5,
+                        edgecolor=plot_style.SURFACE, linewidth=0.5,
                         label=f"W = {w:g}")
                 # Value labels for the first weight only (the rest are in
                 # the table).
@@ -317,11 +320,11 @@ def fig_unreported(results, weights):
                     for yv, vv in zip(yy, v):
                         if np.isfinite(vv) and vv >= 0.5:
                             ax.text(vv + 0.6, yv, f"{vv:.0f}", va="center",
-                                    fontsize=5.5, color=sensitivity.INK2)
+                                    fontsize=5.5, color=plot_style.INK2)
             ax.grid(axis="y", visible=False)
             ax.set_xlabel(xlabel)
             if ci == 0:
-                ax.set_title(f"{region}", color=sensitivity.INK, loc="left")
+                ax.set_title(f"{region}", color=plot_style.INK, loc="left")
         axes[ri, 0].set_yticks(y, labels)
         axes[ri, 0].tick_params(axis="y", length=0)
     handles = [plt.Rectangle((0, 0), 1, 1, fc=SERIES_COLORS[i % 3])
@@ -390,8 +393,9 @@ def cross_section_stats(dist, nearest_in_flooded, land, values, profile_m,
             rows.append(row)
         # Separability of the change: flooded roads get darker after.
         ch = values["change_db"]
-        a = diagnostics.roc_auc(ch[groups["flooded"]],
-                                ch[groups["control"]], "low")
+        a = statistics.roc_auc(
+            ch[groups["flooded"]], ch[groups["control"]], "low"
+        )
         for r in rows[-2:]:
             r["auc_flooded_vs_control"] = a
     return rows
@@ -442,21 +446,21 @@ def fig_cross_section(rows, best_label, edge_m):
                 ax.plot(x, [r[key] for r in rs], color=color, lw=1.4)
             elif g == "flooded":
                 # AUC: one curve (same value in both groups).
-                ax.plot(x, [r[key] for r in rs], color=sensitivity.INK,
+                ax.plot(x, [r[key] for r in rs], color=plot_style.INK,
                         lw=1.4, marker="o", ms=2.2)
-                ax.axhline(0.5, color=sensitivity.AXIS, lw=0.7, zorder=1)
+                ax.axhline(0.5, color=plot_style.AXIS, lw=0.7, zorder=1)
         # The paved edge.
-        ax.axvline(edge_m, color=sensitivity.AXIS, lw=0.7, zorder=1)
+        ax.axvline(edge_m, color=plot_style.AXIS, lw=0.7, zorder=1)
         ax.set_ylabel(ylabel)
         if key == "change_db":
-            ax.axhline(0, color=sensitivity.AXIS, lw=0.7, zorder=1)
+            ax.axhline(0, color=plot_style.AXIS, lw=0.7, zorder=1)
     axes[0, 0].annotate(f"paved edge ≈ {edge_m:.0f} m", (edge_m, 0.97),
                         xycoords=("data", "axes fraction"), xytext=(3, 0),
                         textcoords="offset points", va="top", fontsize=6,
-                        color=sensitivity.MUTED)
+                        color=plot_style.MUTED)
     for ax in axes[1]:
         ax.set_xlabel("Distance from road centerline (m)")
-    axes[1, 2].set_title(best_label, color=sensitivity.MUTED, fontsize=6,
+    axes[1, 2].set_title(best_label, color=plot_style.MUTED, fontsize=6,
                          loc="left")
     fig.legend([Line2D([], [], color=FLOODED_COLOR, lw=1.6),
                 Line2D([], [], color=CONTROL_COLOR, lw=1.6)],
@@ -484,7 +488,7 @@ def _read_composite_db(path, mode):
     numpy.ndarray of float32
         Backscatter in dB, NaN where undefined.
     """
-    d = raster.read_raster(path).data.astype(np.float32)
+    d = geotiff_io.read_raster(path).data.astype(np.float32)
     if mode == "linear":
         with np.errstate(divide="ignore", invalid="ignore"):
             d = 10 * np.log10(d)
@@ -502,7 +506,7 @@ def run_landcover_analysis(overlap_dir, landcover, impervious, centerlines,
     Parameters
     ----------
     overlap_dir : str or pathlib.Path
-        Output folder of :mod:`capella_flood.overlap`.
+        Output folder of :mod:`capella_flood.stage2_score_maps`.
     landcover : str or pathlib.Path
         C-CAP land-cover raster or folder of tiles.
     impervious : str or pathlib.Path
@@ -514,7 +518,7 @@ def run_landcover_analysis(overlap_dir, landcover, impervious, centerlines,
     ranking : str, default "combined"
         ``"combined"`` or a layer name.
     weights : tuple of float, default (1, 2.5, 3)
-        False-alarm weights W whose best maps are analysed; the first
+        False-alarm weights W whose best maps are analyzed; the first
         one is used for figure 12.
     road_layer : str, optional
         Observation layer of road flooding (default: the first name
@@ -541,12 +545,12 @@ def run_landcover_analysis(overlap_dir, landcover, impervious, centerlines,
     # Files only, no display needed.
     import matplotlib
     matplotlib.use("Agg")
-    sensitivity.apply_plot_style()
-    ctx = diagnostics.DiagnosticsContext(overlap_dir)
+    plot_style.apply_plot_style()
+    ctx = scored_maps.ScoredRun(overlap_dir)
     out_dir = Path(out_dir) if out_dir else Path(overlap_dir) / "figures"
     out_dir.mkdir(parents=True, exist_ok=True)
     # The map grid.
-    header = raster.read_raster_header(ctx.paths[0])
+    header = geotiff_io.read_raster_header(ctx.paths[0])
     transform, shape, epsg = header.transform, header.shape, ctx.epsg
     pixel = abs(transform[1])
     pixel_area = abs(transform[1] * transform[5])
@@ -557,29 +561,30 @@ def run_landcover_analysis(overlap_dir, landcover, impervious, centerlines,
 
     # ---- Land cover, water, impervious and roads on the whole grid -----
     LOG.info("sampling C-CAP rasters onto the %d x %d grid", *shape)
-    s = water.sample_rasters_on_grid(
-        {"landcover": water.list_tif_files(landcover),
-         "impervious": water.list_tif_files(impervious)},
+    s = permanent_water.sample_rasters_on_grid(
+        {"landcover": permanent_water.list_tif_files(landcover),
+         "impervious": permanent_water.list_tif_files(impervious)},
         transform, shape, epsg)
     lines = read_centerlines(centerlines, epsg)
-    roads = vector.burn_lines(lines, transform, shape)
+    roads = shapefile_io.burn_lines(lines, transform, shape)
     LOG.info("centerlines: %d line(s), %.1f km on the grid", len(lines),
              roads.sum() * pixel / 1000)
     dist = distance_to_mask(roads, max(roadside_m, profile_m), pixel)
     # Best map at each weight, and its codes.
     best_by_w = {w: ctx.top_rows(ranking, w)[0] for w in weights}
-    codes_by_w = {w: raster.read_raster(
-        consensus.resolve_map_path(r, ctx.overlap_dir)).data
+    codes_by_w = {w: geotiff_io.read_raster(
+        scored_maps.resolve_map_path(r, ctx.overlap_dir)).data
         for w, r in best_by_w.items()}
     # The permanent-water mask of the sweep.
-    water_mask = codes_by_w[weights[0]] == ndfi.PERMANENT_WATER
+    water_mask = codes_by_w[weights[0]] == flood_index.PERMANENT_WATER
     cat = classify_land_cover(s["impervious"], s["landcover"], water_mask,
                               dist, road_surface_m, roadside_m)
     # Categories as a GeoTIFF with a legend, for checking in a GIS.
     cat_tif = out_dir / "landcover_categories.tif"
-    raster.write_raster(cat_tif, raster.Raster(cat, transform, header.crs,
-                                               0))
-    sensitivity.write_table_csv(
+    geotiff_io.write_raster(
+        cat_tif, geotiff_io.Raster(cat, transform, header.crs, 0)
+    )
+    plot_style.write_table_csv(
         out_dir / "landcover_categories_legend.csv",
         [dict(code=c, category=lab) for c, lab in CATEGORIES])
 
@@ -610,9 +615,9 @@ def run_landcover_analysis(overlap_dir, landcover, impervious, centerlines,
                            for r in top))
     written = {"landcover_categories": [str(cat_tif)]}
     fig = fig_unreported(results, list(weights))
-    written["fig11_unreported_flood_landcover"] = sensitivity.save_figure(
+    written["fig11_unreported_flood_landcover"] = plot_style.save_figure(
         fig, out_dir, "fig11_unreported_flood_landcover", formats)
-    sensitivity.write_table_csv(
+    plot_style.write_table_csv(
         out_dir / "fig11_unreported_flood_landcover.csv", results)
 
     # ---- Figure 12: cross-section of the roads (evaluation area) -------
@@ -630,8 +635,8 @@ def run_landcover_analysis(overlap_dir, landcover, impervious, centerlines,
     best = best_by_w[weights[0]]
     codes = codes_by_w[weights[0]][win]
     # Evaluated land within the profile length.
-    land = (ctx.obs.area & (codes != ndfi.MASKED)
-            & (codes != ndfi.PERMANENT_WATER) & (d_win <= profile_m))
+    land = (ctx.obs.area & (codes != flood_index.MASKED)
+            & (codes != flood_index.PERMANENT_WATER) & (d_win <= profile_m))
     # Pixels of other observation layers (e.g. yards) are not part of the
     # road profile.
     for nm in names:
@@ -648,10 +653,10 @@ def run_landcover_analysis(overlap_dir, landcover, impervious, centerlines,
                               mode)[win]
     imperv_win = s["impervious"][win]
     values = dict(
-        impervious=np.where(imperv_win == water.NODATA_CODE, np.nan,
+        impervious=np.where(imperv_win == permanent_water.NODATA_CODE, np.nan,
                             imperv_win == 1),
         pre_db=pre, post_db=post, change_db=post - pre,
-        flagged=(codes == ndfi.FLOOD).astype(float))
+        flagged=(codes == flood_index.FLOOD).astype(float))
     LOG.info("cross-section: %d flooded-road and %d control pixels within "
              "%g m of a centerline", int((land & nearest_flooded).sum()),
              int((land & ~nearest_flooded).sum()), profile_m)
@@ -688,12 +693,11 @@ def run_landcover_analysis(overlap_dir, landcover, impervious, centerlines,
              "at %.1f m", edge_m, edge_m, surface_auc,
              peak["auc_flooded_vs_control"], peak["distance_m"])
     label = (f"best map at W = {weights[0]:g}: "
-             f"{diagnostics.parameter_label(best)}")
+             f"{scored_maps.parameter_label(best)}")
     fig = fig_cross_section(rows, label, edge_m)
-    written["fig12_road_cross_section"] = sensitivity.save_figure(
+    written["fig12_road_cross_section"] = plot_style.save_figure(
         fig, out_dir, "fig12_road_cross_section", formats)
-    sensitivity.write_table_csv(out_dir / "fig12_road_cross_section.csv",
-                                rows)
+    plot_style.write_table_csv(out_dir / "fig12_road_cross_section.csv", rows)
     for k, v in written.items():
         LOG.info("wrote %s", ", ".join(Path(p).name for p in v))
     return written
@@ -716,7 +720,7 @@ def main(argv=None):
         description="Land cover of mapped flooding and road cross-sections "
                     "(figures 11-12)")
     ap.add_argument("overlap_dir",
-                    help="output folder of capella_flood.overlap")
+                    help="output folder of capella_flood.stage2_score_maps")
     ap.add_argument("--landcover", required=True,
                     help="C-CAP land-cover raster or folder of tiles")
     ap.add_argument("--impervious", required=True,
@@ -731,7 +735,7 @@ def main(argv=None):
     ap.add_argument("--weights", type=float, nargs="+",
                     default=[1.0, 2.5, 3.0],
                     help="false-alarm weights W whose best maps are "
-                         "analysed (default 1 2.5 3)")
+                         "analyzed (default 1 2.5 3)")
     ap.add_argument("--road-layer",
                     help="observation layer of road flooding (default: "
                          "name containing 'road')")
@@ -744,7 +748,7 @@ def main(argv=None):
     ap.add_argument("--formats", nargs="+", default=["pdf", "png"],
                     help="figure formats (default pdf png)")
     a = ap.parse_args(argv)
-    workflow.configure_console_logging()
+    run_logging.configure_console_logging()
     run_landcover_analysis(a.overlap_dir, a.landcover, a.impervious,
                            a.centerlines, a.out, a.ranking,
                            tuple(a.weights), a.road_layer, a.road_surface_m,

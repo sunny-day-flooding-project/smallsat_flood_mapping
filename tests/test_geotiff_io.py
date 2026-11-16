@@ -3,7 +3,7 @@
 # Metadata sidecars
 import json
 
-# Array maths
+# Array math
 import numpy as np
 
 # Test framework
@@ -12,11 +12,14 @@ import pytest
 # Write raw / uncompressed files
 import tifffile
 
-# Modules under test
-from capella_flood import raster, workflow
+# Building blocks under test
+from capella_flood.core import geotiff_io
+
+# Stage programs under test
+from capella_flood import stage1_map_flooding
 
 # Raster types
-from capella_flood.raster import Raster, TiffCRS, build_epsg_geokeys
+from capella_flood.core.geotiff_io import Raster, TiffCRS, build_epsg_geokeys
 
 # Helpers
 from conftest import UTM_EPSG, capella_metadata, write_capella_geo
@@ -26,7 +29,9 @@ UTM = TiffCRS(build_epsg_geokeys(UTM_EPSG))
 # 0.35 m grid, like Capella spot GEO
 SRC_T = (1000.0, 0.35, 0.0, 5000.0, 0.0, -0.35)
 # Test both when possible
-BACKENDS = ["tifffile"] + (["rasterio"] if raster.rasterio is not None else [])
+BACKENDS = ["tifffile"] + (
+    ["rasterio"] if geotiff_io.rasterio is not None else []
+)
 
 
 # --------------------------------------------------------------------------
@@ -48,17 +53,19 @@ def test_geotiff_round_trip(tmp_path, read_backend):
         '{"a": 1}',
     )
     # Write
-    path = raster.write_raster(tmp_path / "x.tif", src, backend="tifffile")
+    path = geotiff_io.write_raster(tmp_path / "x.tif", src, backend="tifffile")
     # Read with either backend
-    back = raster.read_raster(path, backend=read_backend)
+    back = geotiff_io.read_raster(path, backend=read_backend)
     # Pixels (NaN == NaN)
     np.testing.assert_array_equal(back.data, data)
     # Georeferencing
     assert back.transform == pytest.approx(src.transform)
     # CRS and nodata
-    assert raster.epsg_from_crs(back.crs) == UTM_EPSG and np.isnan(back.nodata)
+    assert geotiff_io.epsg_from_crs(back.crs) == UTM_EPSG and np.isnan(
+        back.nodata
+    )
     # Embedded JSON
-    assert raster.parse_description_json(back) == {"a": 1}
+    assert geotiff_io.parse_description_json(back) == {"a": 1}
 
 
 def test_pixel_is_point_is_shifted_to_corner(tmp_path):
@@ -73,7 +80,7 @@ def test_pixel_is_point_is_shifted_to_corner(tmp_path):
     # 0.1 degree pixels
     tags = [
         (33550, "d", 3, (0.1, 0.1, 0.0), True),
-        # First pixel *centre* at the degree
+        # First pixel *center* at the degree
         (33922, "d", 6, (0.0, 0.0, 0.0, -91.0, 30.0, 0.0), True),
         # CRS keys with PixelIsPoint
         (34735, "H", len(keys), tuple(keys), True),
@@ -83,7 +90,7 @@ def test_pixel_is_point_is_shifted_to_corner(tmp_path):
         tmp_path / "p.tif", np.zeros((2, 2), np.float32), extratags=tags
     )
     # Read
-    back = raster.read_raster(tmp_path / "p.tif", backend="tifffile")
+    back = geotiff_io.read_raster(tmp_path / "p.tif", backend="tifffile")
     # Half-pixel shift
     assert back.transform[0] == pytest.approx(-91.05) and back.transform[
         3
@@ -98,11 +105,11 @@ def test_header_and_window_reads(tmp_path, rng):
     # Pixel values
     data = rng.integers(0, 100, (50, 40)).astype(np.uint8)
     # Deflate file
-    path = raster.write_raster(
+    path = geotiff_io.write_raster(
         tmp_path / "w.tif", Raster(data, SRC_T, UTM, 255), backend="tifffile"
     )
     # Header only
-    h = raster.read_raster_header(path)
+    h = geotiff_io.read_raster_header(path)
     assert (
         h.data is None
         and h.shape == (50, 40)
@@ -110,14 +117,14 @@ def test_header_and_window_reads(tmp_path, rng):
         and h.nodata == 255
     )
     # Partly outside the image
-    win = raster.read_window(path, -5, 10, 30, 60)
+    win = geotiff_io.read_window(path, -5, 10, 30, 60)
     # Clipped window
     np.testing.assert_array_equal(win.data, data[0:10, 30:40])
     assert win.transform[0] == pytest.approx(
         1000.0 + 30 * 0.35
     ) and win.transform[3] == pytest.approx(5000.0)
     # Entirely outside
-    assert raster.read_window(path, 60, 70, 0, 5) is None
+    assert geotiff_io.read_window(path, 60, 70, 0, 5) is None
 
 
 @pytest.mark.parametrize("compressed", [False, True])
@@ -132,18 +139,20 @@ def test_row_reader_blocks_match_full_read(tmp_path, rng, compressed):
     path = tmp_path / "r.tif"
     # Deflate: not memory-mappable
     if compressed:
-        raster.write_raster(path, Raster(data, SRC_T, UTM), backend="tifffile")
+        geotiff_io.write_raster(
+            path, Raster(data, SRC_T, UTM), backend="tifffile"
+        )
     # Plain strips, like Capella GEO products: memory-mappable
     else:
         tifffile.imwrite(
             path,
             data,
-            extratags=raster._build_geotiff_tags(
+            extratags=geotiff_io._build_geotiff_tags(
                 Raster(data, SRC_T, UTM), data.dtype
             ),
         )
     # Reader under test
-    with raster.RowBlockReader(path, backend="tifffile") as rd:
+    with geotiff_io.RowBlockReader(path, backend="tifffile") as rd:
         # Expected access path
         assert isinstance(rd._arr, np.memmap) == (not compressed)
         # A block of rows
@@ -155,7 +164,7 @@ def test_missing_codec_gives_install_hint(tmp_path, monkeypatch):
 
     This is the case without rasterio or imagecodecs.
     """
-    path = raster.write_raster(
+    path = geotiff_io.write_raster(
         tmp_path / "c.tif",
         Raster(np.ones((4, 4), np.uint8), SRC_T, UTM),
         backend="tifffile",
@@ -168,14 +177,14 @@ def test_missing_codec_gives_install_hint(tmp_path, monkeypatch):
         )
 
     # Pretend decoding needs imagecodecs
-    monkeypatch.setattr(raster, "_read_band_tifffile", fail)
+    monkeypatch.setattr(geotiff_io, "_read_band_tifffile", fail)
     monkeypatch.setattr(
-        raster.tifffile,
+        geotiff_io.tifffile,
         "memmap",
         lambda *_: (_ for _ in ()).throw(ValueError("compressed")),
     )
     with pytest.raises(RuntimeError, match="pip install rasterio"):
-        raster.read_window(path, 0, 2, 0, 2, backend="tifffile")
+        geotiff_io.read_window(path, 0, 2, 0, 2, backend="tifffile")
 
 
 # --------------------------------------------------------------------------
@@ -184,16 +193,16 @@ def test_missing_codec_gives_install_hint(tmp_path, monkeypatch):
 def test_capella_dn_calibration():
     """sigma0 = (SF * DN)^2, i.e. sigma0_dB = 20 log10(SF * DN)."""
     # DN 1000, SF 1e-4
-    s0 = raster.convert_to_sigma0(
+    s0 = geotiff_io.convert_to_sigma0(
         np.array([1000], np.uint16), "capella_dn", 1e-4
     )
     # (0.1)^2
     assert s0[0] == pytest.approx(0.01)
     # 20 log10(0.1)
-    assert raster.intensity_to_db(s0)[0] == pytest.approx(-20.0)
+    assert geotiff_io.intensity_to_db(s0)[0] == pytest.approx(-20.0)
     # Uncalibrated DNs are refused
     with pytest.raises(ValueError):
-        raster.convert_to_sigma0(np.array([1000]), "capella_dn", None)
+        geotiff_io.convert_to_sigma0(np.array([1000]), "capella_dn", None)
 
 
 @pytest.mark.parametrize(
@@ -202,7 +211,7 @@ def test_capella_dn_calibration():
 )
 def test_other_input_scales(scale, data, expected):
     """Amplitude, intensity and dB inputs all map to linear sigma0."""
-    sigma0 = raster.convert_to_sigma0(np.array([data]), scale)
+    sigma0 = geotiff_io.convert_to_sigma0(np.array([data]), scale)
     assert sigma0[0] == pytest.approx(expected, rel=1e-6)
 
 
@@ -216,11 +225,11 @@ def test_metadata_from_embedded_json_and_sidecar(tmp_path):
         incidence=41.5,
     )
     # Parse tag 270
-    meta = raster.read_capella_metadata(raster.read_raster_header(tif))
+    meta = geotiff_io.read_capella_metadata(geotiff_io.read_raster_header(tif))
     # Calibration constant
-    assert raster.get_scale_factor(meta) == 2e-4
+    assert geotiff_io.get_scale_factor(meta) == 2e-4
     # Geometry
-    summary = raster.summarize_acquisition(meta)
+    summary = geotiff_io.summarize_acquisition(meta)
     assert (
         summary["incidence_angle"] == 41.5
         and summary["polarization"] == "HH"
@@ -228,7 +237,7 @@ def test_metadata_from_embedded_json_and_sidecar(tmp_path):
     )
     # Foreign JSON in tag 270, Capella metadata in the sidecar
     plain = tmp_path / "plain.tif"
-    raster.write_raster(
+    geotiff_io.write_raster(
         plain,
         Raster(
             np.ones((2, 2), np.uint16), SRC_T, UTM, None, '{"shape": [2, 2]}'
@@ -241,8 +250,10 @@ def test_metadata_from_embedded_json_and_sidecar(tmp_path):
     )
     # Sidecar wins
     assert (
-        raster.get_scale_factor(
-            raster.read_capella_metadata(raster.read_raster_header(plain))
+        geotiff_io.get_scale_factor(
+            geotiff_io.read_capella_metadata(
+                geotiff_io.read_raster_header(plain)
+            )
         )
         == 3e-4
     )
@@ -265,14 +276,14 @@ def test_check_scan_compatibility():
         polarization="VV",
     )
     # Checks
-    w = raster.check_scan_compatibility([a, b], ["pre", "post"])
+    w = geotiff_io.check_scan_compatibility([a, b], ["pre", "post"])
     # Both caught
     assert any("polarization" in m for m in w) and any(
         "incidence" in m for m in w
     )
     # Compatible pair
     assert (
-        raster.check_scan_compatibility([a, dict(a, incidence_angle=33.0)])
+        geotiff_io.check_scan_compatibility([a, dict(a, incidence_angle=33.0)])
         == []
     )
 
@@ -289,13 +300,13 @@ def test_block_calibration_matches_whole_image(tmp_path):
         SRC_T,
     )
     # Defaults
-    cfg = workflow.load_config({})
+    cfg = stage1_map_flooding.load_config({})
     # Header + calibration function
-    _, info, calibrate = workflow.inspect_sar_scan(str(path), cfg)
+    _, info, calibrate = stage1_map_flooding.inspect_sar_scan(str(path), cfg)
     # Whole image
-    whole, _ = workflow.load_calibrated_scan(str(path), cfg)
+    whole, _ = stage1_map_flooding.load_calibrated_scan(str(path), cfg)
     # Raw DNs
-    raw = raster.read_raster(path).data
+    raw = geotiff_io.read_raster(path).data
     # 10-row blocks
     blocks = np.vstack([calibrate(raw[i : i + 10]) for i in range(0, 64, 10)])
     # Identical (including the NaN fill row)
@@ -312,10 +323,12 @@ def test_missing_scale_factor_fails_early(tmp_path):
 
     The error names the config key to set.
     """
-    path = raster.write_raster(
+    path = geotiff_io.write_raster(
         tmp_path / "n.tif",
         Raster(np.ones((4, 4), np.uint16), SRC_T, UTM),
         backend="tifffile",
     )
     with pytest.raises(ValueError, match="scale_factors"):
-        workflow.inspect_sar_scan(str(path), workflow.load_config({}))
+        stage1_map_flooding.inspect_sar_scan(
+            str(path), stage1_map_flooding.load_config({})
+        )

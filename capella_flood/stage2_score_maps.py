@@ -1,21 +1,21 @@
-r"""Rank swept flood maps by their overlap with observed flooding (stage 2).
+r"""Stage 2: score and rank the flood maps against observed flooding.
 
 Where this fits
 ---------------
-The sweep (:mod:`capella_flood.workflow` with ``outputs.write_maps: all``)
-writes one flood map per parameter combination. This module scores every
+Stage 1 (``stage1_map_flooding`` with ``outputs.write_maps: all``)
+writes one flood map per parameter combination. This program scores every
 map against one or more shapefiles of observed flooding (for example
 reported road flooding and yard flooding), separately for each shapefile
 and for all of them together, and lists the best ``top`` combinations of
 each ranking::
 
-    python -m capella_flood.overlap results/event1 \
+    python -m capella_flood.stage2_score_maps results/event1 \
         --shapefiles data/road_flooding data/yard_flooding --top 20
 
 Its ``overlap_all.csv`` and ``overlap_summary.json`` are the input of the
-analysis stages (:mod:`~capella_flood.sensitivity`,
-:mod:`~capella_flood.consensus`, :mod:`~capella_flood.diagnostics`,
-:mod:`~capella_flood.landcover`).
+stage 3 programs. The scoring itself lives in
+:mod:`capella_flood.core.observation_scoring`; this file reads the maps,
+writes the tables and provides the command line.
 
 Observations of this kind are *presence-only*: a polygon says "flooding
 was seen here", but the absence of a polygon does not prove the ground was
@@ -63,7 +63,7 @@ TSS weighs one point of hit rate against one point of false-alarm rate.
 false_alarm_pct`` instead (*W* = 1 is TSS). It penalizes every flood pixel
 on unobserved land, speckle and large over-flooded areas alike, so it
 always prefers the cleaner of two maps with the same hit rate. *W* > 1
-favours conservative maps.
+favors conservative maps.
 
 ``front_<ranking>.csv`` shows the whole trade-off without choosing *W*:
 the maps on the Pareto front of high hit rate vs low false-alarm rate (no
@@ -113,10 +113,6 @@ import csv
 import json
 # Progress messages.
 import logging
-# ceil / floor.
-import math
-# Parse parameters from map file names.
-import re
 # Guard the per-grid cache shared by the worker threads.
 import threading
 # Run timing.
@@ -126,34 +122,16 @@ from concurrent.futures import ThreadPoolExecutor
 # Filesystem paths.
 from pathlib import Path
 
-# Array maths.
+# Array math.
 import numpy as np
-# Distances to the observations; puddle labelling.
-from scipy import ndimage
 
-# Map codes, raster I/O, shapefiles, sweep keys and logging helpers.
-from . import ndfi, raster, vector, workflow
+# Building blocks used here (see capella_flood/core).
+from .core import (geotiff_io, observation_scoring, run_logging, shapefile_io,
+                   sweep_parameters)
+
 
 # Explicit logger name: __name__ is "__main__" under "python -m".
-LOG = logging.getLogger("capella_flood.overlap")
-
-# Metrics that can rank the maps.
-METRICS = ("TSS", "hit_pct", "features_hit_pct", "precision", "IoU", "F1")
-# Evaluation-area modes.
-AREAS = ("bbox", "buffer", "scene")
-# How layers are combined for the joint ranking.
-COMBINES = ("union", "mean")
-# Map file names written by workflow.combination_tag, e.g.
-# flood_r5_k1.2_a50_s5_w4.tif (optionally flood_best_...).
-_NUMBER = r"[-\d.e+]+"
-TAG_PATTERN = re.compile(
-    rf"flood_(?:best_)?r(?P<focal_radius_m>{_NUMBER})_k(?P<k>{_NUMBER})"
-    rf"_a(?P<min_area_m2>{_NUMBER})_s(?P<max_slope_deg>{_NUMBER})"
-    rf"_w(?P<water_buffer_m>{_NUMBER})\.tif$")
-# Columns written for each layer (and for "all").
-LAYER_COLUMNS = ("hit_pct", "false_alarm_pct", "TSS", "precision", "IoU",
-                 "F1", "features_hit_pct", "coverage_pct", "observed_m2",
-                 "flood_in_observed_m2")
+LOG = logging.getLogger("capella_flood.stage2_score_maps")
 
 
 # --------------------------------------------------------------------------
@@ -198,24 +176,6 @@ def find_flood_maps(paths):
     return found
 
 
-def parse_combination_tag(path):
-    """Read the sweep parameters encoded in a map file name.
-
-    Parameters
-    ----------
-    path : str or pathlib.Path
-        Map file, e.g. ``flood_r5_k1.2_a50_s5_w4.tif``.
-
-    Returns
-    -------
-    dict
-        Parameter name -> value, or an empty dict if the name does not
-        match :data:`TAG_PATTERN`.
-    """
-    m = TAG_PATTERN.search(Path(path).name)
-    return {k: float(v) for k, v in m.groupdict().items()} if m else {}
-
-
 def load_sweep_rows_by_tag(run_dir):
     """Load ``sweep_results.csv`` keyed by combination tag.
 
@@ -230,7 +190,7 @@ def load_sweep_rows_by_tag(run_dir):
         Tag -> row (strings), or an empty dict if the table is absent,
         foreign or damaged.
     """
-    # Written by the workflow.
+    # Written by stage 1.
     table = Path(run_dir) / "sweep_results.csv"
     if not table.exists():
         return {}
@@ -239,517 +199,12 @@ def load_sweep_rows_by_tag(run_dir):
         for row in csv.DictReader(fh):
             # Rebuild the file-name tag from the row's parameters.
             try:
-                params = {k: float(row[k]) for k in workflow.SWEEP_KEYS}
-                out[workflow.combination_tag(params)] = row
+                params = {
+                    k: float(row[k]) for k in sweep_parameters.SWEEP_KEYS
+                }
+                out[sweep_parameters.combination_tag(params)] = row
             except (KeyError, ValueError):
                 return {}
-    return out
-
-
-# --------------------------------------------------------------------------
-# Observations on the map grid
-# --------------------------------------------------------------------------
-class Observations:
-    """All observation layers burned onto the evaluation window of a grid.
-
-    Only the window around the observations is read from each map, which
-    makes scoring hundreds of maps fast.
-
-    Parameters
-    ----------
-    layers : list of vector.Layer
-        Observed-flooding layers.
-    header : Raster
-        Header of a flood map (grid definition).
-    area : {"bbox", "buffer", "scene"}
-        Evaluation area: the bounding box of all features plus
-        ``buffer_m``, only pixels within ``buffer_m`` of a feature, or the
-        whole map.
-    buffer_m : float
-        Margin around the features (m).
-    point_buffer_m : float
-        Disc radius for point features (m).
-
-    Attributes
-    ----------
-    epsg : int
-        EPSG code of the map grid.
-    pixel_area : float
-        Square metres per pixel.
-    window : tuple of int
-        ``(row0, row1, col0, col1)`` read from each map.
-    transform : tuple of float
-        Geotransform of the window.
-    shape : tuple of int
-        Size of the window.
-    crs : object
-        CRS of the maps.
-    area : numpy.ndarray of bool
-        Evaluation area inside the window.
-    masks : dict
-        Layer name -> bool mask of its features in the window.
-    union : numpy.ndarray of bool
-        Any layer.
-    features : dict
-        Layer name -> ``(feature_ids, flat_index)`` in the window.
-    info : dict
-        Layer name -> rasterization diagnostics (see
-        :func:`vector.rasterize_layer`).
-    """
-
-    def __init__(self, layers, header, area="bbox", buffer_m=100.0,
-                 point_buffer_m=10.0):
-        """Burn the layers and define the evaluation window and area.
-
-        Parameters
-        ----------
-        layers : list of vector.Layer
-            Observed-flooding layers.
-        header : Raster
-            Header of a flood map.
-        area : {"bbox", "buffer", "scene"}, default "bbox"
-            Evaluation area mode.
-        buffer_m : float, default 100
-            Margin around the features (m).
-        point_buffer_m : float, default 10
-            Disc radius for point features (m).
-
-        Raises
-        ------
-        ValueError
-            If ``area`` is unknown, the layers are empty, or no feature
-            overlaps the maps.
-        """
-        if area not in AREAS:
-            raise ValueError(f"area must be one of {AREAS}")
-        # Map CRS.
-        self.epsg = vector.epsg_of_grid(header.crs)
-        # Full map grid.
-        transform, (h, w) = header.transform, header.shape
-        self.pixel_area = abs(transform[1] * transform[5])
-        # Buffer in pixels.
-        pad = int(math.ceil(buffer_m / abs(transform[1])))
-        if area == "scene":
-            # The whole map.
-            r0, r1, c0, c1 = 0, h, 0, w
-        else:
-            # Bounding box of every vertex of every layer, plus the
-            # buffer. Polygons have several rings per feature; points have
-            # one array per feature.
-            pts = [vector.map_to_pixel(
-                vector.transform_to_grid_crs(xy, ly.crs, self.epsg),
-                transform)
-                for ly in layers for f in ly.features
-                for xy in (f if ly.kind == "polygon" else [f])]
-            if not pts:
-                raise ValueError("the shapefiles contain no features")
-            # (col, row) of all vertices.
-            pts = np.vstack(pts)
-            # Points grow by their disc radius as well.
-            pad_pts = pad + int(math.ceil(point_buffer_m
-                                          / abs(transform[1])))
-            r0 = max(0, math.floor(pts[:, 1].min()) - pad_pts)
-            r1 = min(h, math.ceil(pts[:, 1].max()) + pad_pts + 1)
-            c0 = max(0, math.floor(pts[:, 0].min()) - pad_pts)
-            c1 = min(w, math.ceil(pts[:, 0].max()) + pad_pts + 1)
-            if r1 <= r0 or c1 <= c0:
-                raise ValueError("none of the shapefile features overlap "
-                                 "the flood maps; check their CRS")
-        # The window read from each map, with its own transform and size.
-        self.window = (r0, r1, c0, c1)
-        x0, dx, rx, y0, ry, dy = transform
-        self.transform = (x0 + c0 * dx, dx, rx, y0 + r0 * dy, ry, dy)
-        self.shape = (r1 - r0, c1 - c0)
-        # For writing the inspection raster.
-        self.crs = header.crs
-        # Per-layer masks, feature pixels and diagnostics.
-        self.masks, self.features, self.info = {}, {}, {}
-        for ly in layers:
-            fid, idx, info = vector.rasterize_layer(
-                ly, self.transform, self.shape, self.epsg, point_buffer_m)
-            mask = np.zeros(self.shape, bool)
-            mask.flat[idx] = True
-            self.masks[ly.name] = mask
-            self.features[ly.name] = (fid, idx)
-            self.info[ly.name] = info
-        # Pixels inside any layer.
-        if self.masks:
-            self.union = np.logical_or.reduce(list(self.masks.values()))
-        else:
-            self.union = np.zeros(self.shape, bool)
-        if area == "buffer":
-            # Pixels within buffer_m of any observation.
-            dist = ndimage.distance_transform_edt(
-                ~self.union, sampling=(abs(dy), abs(dx)))
-            self.area = dist <= buffer_m
-        else:
-            # The whole window.
-            self.area = np.ones(self.shape, bool)
-
-    def log_summary(self):
-        """Log what was burned and the size of the evaluation area."""
-        for name, mask in self.masks.items():
-            i = self.info[name]
-            outside = (f", {i['n_outside']} outside the maps"
-                       if i["n_outside"] else "")
-            tiny = (f", {i['n_tiny']} smaller than a pixel (burned at "
-                    "their vertices)" if i["n_tiny"] else "")
-            LOG.info("%s: %d feature(s), %.0f m2 on the grid%s%s", name,
-                     i["n_features"],
-                     np.count_nonzero(mask) * self.pixel_area, outside, tiny)
-        LOG.info("evaluation area: %.3f km2 (%d x %d px window), of which "
-                 "%.3f km2 observed flooding",
-                 np.count_nonzero(self.area) * self.pixel_area / 1e6,
-                 *self.shape,
-                 np.count_nonzero(self.union & self.area)
-                 * self.pixel_area / 1e6)
-
-    def write_geotiff(self, out_dir):
-        """Write the burned layers and evaluation area for GIS checking.
-
-        Parameters
-        ----------
-        out_dir : str or pathlib.Path
-            Folder of ``observations.tif``.
-
-        Returns
-        -------
-        dict
-            Layer name -> code in the raster (2, 3, ...).
-        """
-        # 0 outside the evaluation area, 1 background.
-        code = np.zeros(self.shape, np.uint8)
-        code[self.area] = 1
-        # 2, 3, ...: the layers (later ones on top).
-        for i, mask in enumerate(self.masks.values(), start=2):
-            code[mask & self.area] = i
-        raster.write_raster(Path(out_dir) / "observations.tif",
-                            raster.Raster(code, self.transform, self.crs,
-                                          None))
-        # Legend.
-        return {name: i for i, name in enumerate(self.masks, start=2)}
-
-
-def _percent(num, den):
-    """Return a percentage, NaN for an empty denominator.
-
-    Parameters
-    ----------
-    num, den : float
-        Numerator and denominator.
-
-    Returns
-    -------
-    float
-        ``100 * num / den`` or NaN.
-    """
-    return float(100.0 * num / den) if den > 0 else float("nan")
-
-
-def _presence_only_scores(flood, valid, inside, background, fid, idx,
-                          n_features, feature_min_pct, pixel_area):
-    """Score one map against one set of features (see module docstring).
-
-    Parameters
-    ----------
-    flood : numpy.ndarray of bool
-        Mapped flood in the window.
-    valid : numpy.ndarray of bool
-        Evaluated pixels (not masked, inside the evaluation area).
-    inside : numpy.ndarray of bool
-        Observed pixels of these features.
-    background : numpy.ndarray of bool
-        Land outside every observation.
-    fid, idx : numpy.ndarray of int or None
-        Feature id and flat pixel index of every burned pixel; None skips
-        the per-feature score.
-    n_features : int
-        Number of features.
-    feature_min_pct : float
-        Detection threshold for ``features_hit_pct``.
-    pixel_area : float
-        Square metres per pixel.
-
-    Returns
-    -------
-    dict
-        ``hit_pct``, ``false_alarm_pct``, ``TSS``, ``precision``,
-        ``IoU``, ``F1``, ``coverage_pct``, ``observed_m2``,
-        ``flood_in_observed_m2`` and (with features) ``features_hit_pct``.
-    """
-    # Evaluated observed and background pixels.
-    obs = inside & valid
-    bg = background & valid
-    # Confusion counts.
-    tp = int(np.count_nonzero(flood & obs))
-    fn = int(np.count_nonzero(obs)) - tp
-    fp = int(np.count_nonzero(flood & bg))
-    tn = int(np.count_nonzero(bg)) - fp
-    # Recall and false-alarm rate.
-    hit, fa = _percent(tp, tp + fn), _percent(fp, fp + tn)
-    out = dict(hit_pct=hit, false_alarm_pct=fa, TSS=hit - fa,
-               precision=_percent(tp, tp + fp),
-               IoU=_percent(tp, tp + fn + fp),
-               F1=_percent(2 * tp, 2 * tp + fn + fp),
-               coverage_pct=_percent(tp + fn, np.count_nonzero(inside)),
-               observed_m2=(tp + fn) * pixel_area,
-               flood_in_observed_m2=tp * pixel_area)
-    if fid is not None:
-        # Per feature: evaluated pixels and flooded ones.
-        v = valid.ravel()[idx]
-        f = flood.ravel()[idx] & v
-        n_valid = np.bincount(fid, weights=v.astype(float),
-                              minlength=n_features)
-        n_flood = np.bincount(fid, weights=f.astype(float),
-                              minlength=n_features)
-        # Features the map could see at all.
-        seen = n_valid > 0
-        # Detected: some flood, and more than feature_min_pct of it.
-        hit_f = (seen & (n_flood > 0)
-                 & (100.0 * n_flood
-                    > feature_min_pct * np.maximum(n_valid, 1)))
-        out["features_hit_pct"] = _percent(np.count_nonzero(hit_f),
-                                           np.count_nonzero(seen))
-    return out
-
-
-def puddle_stats(flood, water, observed, land, pixel_area):
-    """Count isolated flood patches (touching no observation or water).
-
-    Parameters
-    ----------
-    flood : numpy.ndarray of bool
-        Evaluated flood pixels.
-    water : numpy.ndarray of bool
-        Permanent water.
-    observed : numpy.ndarray of bool
-        Observed features (all layers).
-    land : numpy.ndarray of bool
-        Evaluated land outside the observations (density denominator).
-    pixel_area : float
-        Square metres per pixel.
-
-    Returns
-    -------
-    dict
-        ``puddles``, ``puddles_per_km2`` and ``puddle_area_pct``.
-    """
-    # 8-connectivity, as in the sweep.
-    eight = np.ones((3, 3), bool)
-    # Flood patches.
-    labels, n = ndimage.label(flood, structure=eight)
-    # Pixels touching an observation or water.
-    anchor = ndimage.binary_dilation(observed | water, structure=eight)
-    # Patches connected to them (label 0 is the background).
-    attached = np.unique(labels[anchor & flood])
-    attached = attached[attached > 0]
-    # Pixels per patch, and pixels of the isolated ones.
-    sizes = np.bincount(labels.ravel(), minlength=n + 1)
-    puddle_px = int(sizes[1:].sum() - sizes[attached].sum())
-    # Density per km2 of evaluated land.
-    land_px = int(np.count_nonzero(land))
-    km2 = land_px * pixel_area / 1e6
-    n_puddles = n - attached.size
-    return dict(puddles=int(n_puddles),
-                puddles_per_km2=(n_puddles / km2 if km2 > 0
-                                 else float("nan")),
-                puddle_area_pct=_percent(puddle_px, land_px))
-
-
-def score_map(window_data, obs, feature_min_pct=0.0):
-    """Score one flood-map window against every layer and their union.
-
-    Parameters
-    ----------
-    window_data : numpy.ndarray of uint8
-        Flood-map codes on ``obs.window`` (1 = flood, 255 = masked).
-    obs : Observations
-        Burned layers.
-    feature_min_pct : float, default 0
-        A feature counts as detected when more than this share of its
-        area is flood (0 = any flood pixel).
-
-    Returns
-    -------
-    dict
-        ``puddles*`` (see :func:`puddle_stats`), ``<layer>_<metric>``,
-        ``all_<metric>`` and ``mean_<metric>`` columns.
-    """
-    # Evaluated pixels: not masked, inside the evaluation area.
-    valid = (window_data != ndfi.MASKED) & obs.area
-    # Mapped flood, and permanent water (never flood, not land).
-    flood = window_data == ndfi.FLOOD
-    water_px = window_data == ndfi.PERMANENT_WATER
-    # Land outside every observation.
-    background = obs.area & ~obs.union & ~water_px
-    row = puddle_stats(flood & valid, water_px, obs.union & obs.area,
-                       valid & background, obs.pixel_area)
-    # Per-layer scores (also kept for the mean).
-    per_layer = []
-    for name, mask in obs.masks.items():
-        fid, idx = obs.features[name]
-        s = _presence_only_scores(flood, valid, mask & obs.area, background,
-                                  fid, idx, obs.info[name]["n_features"],
-                                  feature_min_pct, obs.pixel_area)
-        per_layer.append(s)
-        row.update({f"{name}_{k}": v for k, v in s.items()})
-    # Union of all layers: feature ids made unique across layers by
-    # offsetting each layer's ids by the feature count of earlier layers.
-    names = list(obs.masks)
-    fid_all = np.concatenate([
-        obs.features[n][0]
-        + sum(obs.info[m]["n_features"] for m in names[:i])
-        for i, n in enumerate(names)])
-    idx_all = np.concatenate([obs.features[n][1] for n in obs.masks])
-    n_all = sum(i["n_features"] for i in obs.info.values())
-    s = _presence_only_scores(flood, valid, obs.union & obs.area, background,
-                              fid_all, idx_all, n_all, feature_min_pct,
-                              obs.pixel_area)
-    row.update({f"all_{k}": v for k, v in s.items()})
-    # Equal-weight combination of the layers.
-    for k in ("hit_pct", "false_alarm_pct") + METRICS:
-        vals = [p[k] for p in per_layer]
-        row[f"mean_{k}"] = float(np.mean(vals)) if vals else float("nan")
-    return row
-
-
-# --------------------------------------------------------------------------
-# Ranking
-# --------------------------------------------------------------------------
-def rank_rows(rows, column, top, tiebreak=None):
-    """Return the ``top`` rows with the highest ``column`` (NaN last).
-
-    Ties are broken by the lower false-alarm rate (``tiebreak`` column),
-    then by file name, so the order is reproducible.
-
-    Parameters
-    ----------
-    rows : list of dict
-        Scored maps (each has a ``map`` entry).
-    column : str
-        Column to maximize.
-    top : int
-        Number of rows returned.
-    tiebreak : str, optional
-        Column to minimize on ties (e.g. the false-alarm rate).
-
-    Returns
-    -------
-    list of dict
-        Best rows first.
-    """
-    def sort_key(r):
-        """Build the ascending sort key of one row.
-
-        Parameters
-        ----------
-        r : dict
-            Scored map.
-
-        Returns
-        -------
-        tuple
-            (is NaN, -score, tie-break value, map path).
-        """
-        v = r.get(column, float("nan"))
-        fa = r.get(tiebreak, float("nan")) if tiebreak else 0.0
-        return (np.isnan(v), -v if not np.isnan(v) else 0.0,
-                fa if not np.isnan(fa) else np.inf, r["map"])
-
-    return sorted(rows, key=sort_key)[:top]
-
-
-def pareto_front(rows, gain, cost):
-    """Return the rows not dominated in (high ``gain``, low ``cost``).
-
-    A row is on the front when no other row has both a higher (or equal)
-    ``gain`` and a lower (or equal) ``cost``, with at least one strictly
-    better. Rows with NaN in either value are left out.
-
-    Parameters
-    ----------
-    rows : list of dict
-        Scored maps.
-    gain : str
-        Column to maximize (e.g. hit rate).
-    cost : str
-        Column to minimize (e.g. false-alarm rate).
-
-    Returns
-    -------
-    list of dict
-        Front rows sorted by increasing cost.
-    """
-    # Rows with both values defined.
-    ok = [r for r in rows
-          if not (np.isnan(r.get(gain, np.nan))
-                  or np.isnan(r.get(cost, np.nan)))]
-    front, best = [], -np.inf
-    # Cheapest first; on equal cost, the highest gain first.
-    for r in sorted(ok, key=lambda r: (r[cost], -r[gain], r["map"])):
-        # Better than everything that costs less: on the front.
-        if r[gain] > best:
-            front.append(r)
-            best = r[gain]
-    return front
-
-
-def winning_weight_ranges(front, gain, cost):
-    """Return the range of W for which each front row maximizes a score.
-
-    The score is ``gain - W * cost``. Only rows on the upper convex hull
-    of the front can win for some W; the others get ``(nan, nan)``.
-
-    Parameters
-    ----------
-    front : list of dict
-        Output of :func:`pareto_front`.
-    gain, cost : str
-        Columns as in :func:`pareto_front`.
-
-    Returns
-    -------
-    list of tuple of float
-        ``(weight_min, weight_max)`` per row of ``front`` (``inf`` for
-        the most conservative hull row).
-    """
-    # (cost, gain) points, sorted by increasing cost and gain.
-    pts = [(r[cost], r[gain]) for r in front]
-    # Indices on the upper hull (monotone chain).
-    hull = []
-    for i, (x, y) in enumerate(pts):
-        # Drop the last hull point while it lies on or below the chord
-        # from the one before it to the new point.
-        while len(hull) >= 2:
-            (x1, y1), (x2, y2) = pts[hull[-2]], pts[hull[-1]]
-            if (y2 - y1) * (x - x1) <= (y - y1) * (x2 - x1):
-                hull.pop()
-            else:
-                break
-        hull.append(i)
-
-    def slope(a, b):
-        """Return the gain per unit cost between two points.
-
-        Parameters
-        ----------
-        a, b : int
-            Indices into ``pts``.
-
-        Returns
-        -------
-        float
-            Slope of the segment from ``a`` to ``b``.
-        """
-        return (pts[b][1] - pts[a][1]) / (pts[b][0] - pts[a][0])
-
-    out = [(float("nan"), float("nan"))] * len(pts)
-    for j, i in enumerate(hull):
-        # Above w_max the previous (more conservative) row wins.
-        w_max = float("inf") if j == 0 else slope(hull[j - 1], i)
-        # Below w_min the next (more liberal) row wins.
-        w_min = 0.0 if j == len(hull) - 1 else slope(i, hull[j + 1])
-        out[i] = (w_min, w_max)
     return out
 
 
@@ -840,12 +295,12 @@ def score_and_rank_maps(results, shapefiles, *, names=None, out_dir=None,
     top : int, default 20
         Rows per ranking.
     rank_by : str, default "TSS"
-        One of :data:`METRICS`.
+        One of :data:`observation_scoring.METRICS`.
     combine : {"union", "mean"}, default "union"
         Joint ranking on the union of the layers or the mean of their
         scores.
     area : {"bbox", "buffer", "scene"}, default "bbox"
-        Evaluation area (see :class:`Observations`).
+        Evaluation area (see :class:`observation_scoring.Observations`).
     buffer_m : float, default 100
         Margin around the observations for ``bbox`` / ``buffer``.
     point_buffer_m : float, default 10
@@ -876,10 +331,14 @@ def score_and_rank_maps(results, shapefiles, *, names=None, out_dir=None,
     """
     t0 = time.time()
     # Validate the options.
-    if rank_by not in METRICS:
-        raise ValueError(f"rank_by must be one of {METRICS}")
-    if combine not in COMBINES:
-        raise ValueError(f"combine must be one of {COMBINES}")
+    if rank_by not in observation_scoring.METRICS:
+        raise ValueError(
+            f"rank_by must be one of {observation_scoring.METRICS}"
+        )
+    if combine not in observation_scoring.COMBINES:
+        raise ValueError(
+            f"combine must be one of {observation_scoring.COMBINES}"
+        )
     if false_alarm_weight != 1 and rank_by != "TSS":
         raise ValueError(
             "false_alarm_weight modifies TSS; use it with rank_by='TSS'")
@@ -898,17 +357,17 @@ def score_and_rank_maps(results, shapefiles, *, names=None, out_dir=None,
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     # Run log.
-    handler = workflow.attach_log_file(out_dir / "overlap.log")
+    handler = run_logging.attach_log_file(out_dir / "overlap.log")
     try:
         # Read the shapefiles (names default to the file stems).
-        layers = [vector.read_shapefile(p, n) for p, n in
+        layers = [shapefile_io.read_shapefile(p, n) for p, n in
                   zip(shapefiles, names or [None] * len(shapefiles))]
         if len({ly.name for ly in layers}) != len(layers):
             raise ValueError("layer names must be unique; pass names=")
         for ly in layers:
             if shapefile_epsg is not None:
                 # User override of the CRS.
-                ly.crs = vector.crs_from_epsg(shapefile_epsg)
+                ly.crs = shapefile_io.crs_from_epsg(shapefile_epsg)
             elif ly.crs["kind"] == "unknown":
                 raise ValueError(f"{ly.path} has no .prj file; set "
                                  "shapefile_epsg (--shapefile-epsg)")
@@ -940,9 +399,9 @@ def score_and_rank_maps(results, shapefiles, *, names=None, out_dir=None,
             bool
                 True if the folder has a table that lacks this map.
             """
-            params = parse_combination_tag(m)
+            params = sweep_parameters.parse_combination_tag(m)
             return bool(tables.get(run) and params
-                        and workflow.combination_tag(params)
+                        and sweep_parameters.combination_tag(params)
                         not in tables[run])
 
         # Maps the current sweep_results.csv does not describe.
@@ -977,12 +436,12 @@ def score_and_rank_maps(results, shapefiles, *, names=None, out_dir=None,
 
             Returns
             -------
-            Observations
+            observation_scoring.Observations
                 Built once per distinct grid.
             """
-            h = raster.read_raster_header(path)
+            h = geotiff_io.read_raster_header(path)
             key = (tuple(h.transform), tuple(h.shape),
-                   vector.epsg_of_grid(h.crs))
+                   shapefile_io.epsg_of_grid(h.crs))
             with lock:
                 return _build_observations_once(key, h, path)
 
@@ -1000,12 +459,13 @@ def score_and_rank_maps(results, shapefiles, *, names=None, out_dir=None,
 
             Returns
             -------
-            Observations
+            observation_scoring.Observations
                 Cached observations for this grid.
             """
             if key not in observations:
-                observations[key] = Observations(layers, h, area, buffer_m,
-                                                 point_buffer_m)
+                observations[key] = observation_scoring.Observations(
+                    layers, h, area, buffer_m, point_buffer_m
+                )
                 if len(observations) == 1:
                     # First grid: describe it and write observations.tif.
                     observations[key].log_summary()
@@ -1036,10 +496,10 @@ def score_and_rank_maps(results, shapefiles, *, names=None, out_dir=None,
             obs = observations_for_map(path)
             # Only the window around the observations is read.
             r0, r1, c0, c1 = obs.window
-            data = raster.read_window(path, r0, r1, c0, c1).data
+            data = geotiff_io.read_window(path, r0, r1, c0, c1).data
             # Parameters from the file name.
-            params = parse_combination_tag(path)
-            tag = (workflow.combination_tag(params) if params
+            params = sweep_parameters.parse_combination_tag(path)
+            tag = (sweep_parameters.combination_tag(params) if params
                    else Path(path).stem)
             row = dict(run=run, map_file=Path(path).name, map=str(path),
                        tag=tag, **params)
@@ -1048,7 +508,9 @@ def score_and_rank_maps(results, shapefiles, *, names=None, out_dir=None,
             if extra:
                 row["threshold"] = float(extra["threshold"])
                 row["scene_flood_area_m2"] = float(extra["flood_area_m2"])
-            row.update(score_map(data, obs, feature_min_pct))
+            row.update(
+                observation_scoring.score_map(data, obs, feature_min_pct)
+            )
             return row
 
         # Build (and log) the observations before going parallel.
@@ -1064,7 +526,7 @@ def score_and_rank_maps(results, shapefiles, *, names=None, out_dir=None,
 
         # ---- Tables ----------------------------------------------------
         # Parameter columns present in the rows.
-        params = [k for k in workflow.SWEEP_KEYS
+        params = [k for k in sweep_parameters.SWEEP_KEYS
                   if any(k in r for r in rows)]
         # Leading columns: run (several sources only), parameters and the
         # values from the sweep table.
@@ -1073,13 +535,22 @@ def score_and_rank_maps(results, shapefiles, *, names=None, out_dir=None,
                    if any(c in r for r in rows)])
         layer_names = [ly.name for ly in layers]
         # Every column of overlap_all.csv.
-        all_cols = (["map_file"] + lead
-                    + ["puddles", "puddles_per_km2", "puddle_area_pct"]
-                    + [f"{p}_{c}" for p in layer_names + ["all"]
-                       for c in LAYER_COLUMNS]
-                    + [f"mean_{c}"
-                       for c in ("hit_pct", "false_alarm_pct") + METRICS]
-                    + ["map"])
+        all_cols = (
+            ["map_file"]
+            + lead
+            + ["puddles", "puddles_per_km2", "puddle_area_pct"]
+            + [
+                f"{p}_{c}"
+                for p in layer_names + ["all"]
+                for c in observation_scoring.LAYER_COLUMNS
+            ]
+            + [
+                f"mean_{c}"
+                for c in ("hit_pct", "false_alarm_pct")
+                + observation_scoring.METRICS
+            ]
+            + ["map"]
+        )
         full = out_dir / "overlap_all.csv"
         with open(full, "w", newline="") as fh:
             w = csv.DictWriter(fh, fieldnames=all_cols,
@@ -1134,7 +605,7 @@ def score_and_rank_maps(results, shapefiles, *, names=None, out_dir=None,
                 title += (" with false alarms weighted "
                           f"x{false_alarm_weight:g}")
             # The ranking itself.
-            best = rank_rows(rows, score_col, top, fa)
+            best = observation_scoring.rank_rows(rows, score_col, top, fa)
             out_cols = (["map_file"] + cols
                         + [f"{p}_{c}" for c in ("IoU", "F1", "coverage_pct")
                            if f"{p}_{c}" in all_cols]
@@ -1151,8 +622,8 @@ def score_and_rank_maps(results, shapefiles, *, names=None, out_dir=None,
                        [c for c in cols if c not in hidden] + ["map_file"],
                        strip=f"{p}_")
             # The hit / false-alarm trade-off.
-            front = pareto_front(rows, hit, fa)
-            ranges = winning_weight_ranges(front, hit, fa)
+            front = observation_scoring.pareto_front(rows, hit, fa)
+            ranges = observation_scoring.winning_weight_ranges(front, hit, fa)
             for r, (w0, w1) in zip(front, ranges):
                 r["weight_min"], r["weight_max"] = w0, w1
             front_cols = (["map_file"] + lead
@@ -1184,7 +655,7 @@ def score_and_rank_maps(results, shapefiles, *, names=None, out_dir=None,
         LOG.exception("overlap comparison failed")
         raise
     finally:
-        workflow.detach_log_file(handler)
+        run_logging.detach_log_file(handler)
 
 
 def main(argv=None):
@@ -1202,9 +673,11 @@ def main(argv=None):
     """
     ap = argparse.ArgumentParser(
         description="Rank swept flood maps by their overlap with "
-                    "observed-flooding shapefiles",
-        epilog="example: python -m capella_flood.overlap results/event1 "
-               "--shapefiles data/road_flooding data/yard_flooding --top 20")
+        "observed-flooding shapefiles",
+        epilog="example: python -m capella_flood.stage2_score_maps "
+        "results/event1 --shapefiles data/road_flooding "
+        "data/yard_flooding --top 20",
+    )
     ap.add_argument("results", nargs="+",
                     help="sweep output folder(s) (with maps/), folders of "
                          "maps or map files")
@@ -1214,15 +687,27 @@ def main(argv=None):
                     help="layer names (default: shapefile names)")
     ap.add_argument("-n", "--top", type=int, default=20,
                     help="rows per ranking (default 20)")
-    ap.add_argument("--rank-by", choices=METRICS, default="TSS",
-                    help="ranking metric (default TSS)")
-    ap.add_argument("--combine", choices=COMBINES, default="union",
-                    help="joint ranking on the union of the layers or the "
-                         "mean of their scores (default union)")
-    ap.add_argument("--area", choices=AREAS, default="bbox",
-                    help="evaluation area: features' bounding box + buffer, "
-                         "pixels within buffer of a feature, or the whole "
-                         "map (default bbox)")
+    ap.add_argument(
+        "--rank-by",
+        choices=observation_scoring.METRICS,
+        default="TSS",
+        help="ranking metric (default TSS)",
+    )
+    ap.add_argument(
+        "--combine",
+        choices=observation_scoring.COMBINES,
+        default="union",
+        help="joint ranking on the union of the layers or the "
+        "mean of their scores (default union)",
+    )
+    ap.add_argument(
+        "--area",
+        choices=observation_scoring.AREAS,
+        default="bbox",
+        help="evaluation area: features' bounding box + buffer, "
+        "pixels within buffer of a feature, or the whole "
+        "map (default bbox)",
+    )
     ap.add_argument("--buffer-m", type=float, default=100.0,
                     help="margin around the features in m (default 100)")
     ap.add_argument("--point-buffer-m", type=float, default=10.0,
@@ -1234,7 +719,7 @@ def main(argv=None):
                     help="CRS of the shapefiles when a .prj is missing")
     ap.add_argument("-w", "--false-alarm-weight", type=float, default=1.0,
                     help="rank by hit_pct - W x false_alarm_pct (default 1 "
-                         "= TSS; >1 favours cleaner maps)")
+                         "= TSS; >1 favors cleaner maps)")
     ap.add_argument("--include-unlisted", action="store_true",
                     help="also score maps missing from sweep_results.csv "
                          "(left-overs of an earlier run)")
@@ -1248,7 +733,7 @@ def main(argv=None):
     # One name per shapefile.
     if a.names and len(a.names) != len(a.shapefiles):
         ap.error("--names needs one name per shapefile")
-    workflow.configure_console_logging(a.verbose)
+    run_logging.configure_console_logging(a.verbose)
     score_and_rank_maps(
         a.results, a.shapefiles, names=a.names, out_dir=a.out, top=a.top,
         rank_by=a.rank_by, combine=a.combine, area=a.area,

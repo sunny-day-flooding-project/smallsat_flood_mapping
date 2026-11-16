@@ -3,7 +3,7 @@
 Where this fits
 ---------------
 Every Capella GEO scan has its own map grid, so a pixel-wise change index
-needs all inputs on one common grid. The workflow first calls
+needs all inputs on one common grid. Stage 1 first calls
 :func:`compute_common_grid` to define that grid (the intersection of the
 scan footprints at a chosen resolution), then puts every scan and every
 ancillary layer onto it with the resampling functions in this module.
@@ -18,7 +18,7 @@ Capella GEO products are delivered in UTM / WGS84, while the ancillary
 water and elevation tiles are in geographic coordinates.
 :func:`warp_lonlat_to_utm` samples such tiles onto the UTM analysis grid
 with the Kruger series of the transverse Mercator projection (see
-:func:`latlon_to_utm`), accurate to about a millimetre inside a UTM zone
+:func:`latlon_to_utm`), accurate to about a millimeter inside a UTM zone
 (third-order series). NAD83 (USGS 3DEP) is treated as WGS84; the ~1-2 m
 datum difference is irrelevant for 10-30 m ancillary data.
 """
@@ -29,14 +29,15 @@ from __future__ import annotations
 # floor / ceil / sqrt for grid sizes and constants.
 import math
 
-# Array maths.
+# Array math.
 import numpy as np
 # Interpolation (map_coordinates).
 from scipy import ndimage
 
-# Raster container, CRS helpers and backend detection.
-from . import raster
-from .raster import Raster, same_crs
+# Building blocks used here (see capella_flood/core).
+from . import geotiff_io
+from .geotiff_io import Raster, same_crs
+
 
 # Supported resampling methods.
 METHODS = ("average", "bilinear", "nearest")
@@ -118,7 +119,7 @@ def utm_central_meridian(zone):
     Returns
     -------
     float
-        Longitude in degrees (zone 1 is centred on 177 W).
+        Longitude in degrees (zone 1 is centered on 177 W).
     """
     # Zones are 6 degrees wide, starting at 180 W.
     return -183.0 + 6.0 * zone
@@ -139,9 +140,9 @@ def latlon_to_utm(lat, lon, zone, south=False):
     Returns
     -------
     easting : numpy.ndarray
-        UTM easting in metres.
+        UTM easting in meters.
     northing : numpy.ndarray
-        UTM northing in metres.
+        UTM northing in meters.
 
     References
     ----------
@@ -166,7 +167,7 @@ def latlon_to_utm(lat, lon, zone, south=False):
     for j, a in enumerate(_ALPHA, start=1):
         xi += a * np.sin(2 * j * xi_p) * np.cosh(2 * j * eta_p)
         eta += a * np.cos(2 * j * xi_p) * np.sinh(2 * j * eta_p)
-    # Scale to metres and add the false easting / northing.
+    # Scale to meters and add the false easting / northing.
     easting = UTM_E0 + UTM_K0 * _A * eta
     northing = UTM_K0 * _A * xi + (UTM_N0_SOUTH if south else 0.0)
     return easting, northing
@@ -178,7 +179,7 @@ def utm_to_latlon(easting, northing, zone, south=False):
     Parameters
     ----------
     easting, northing : array_like
-        UTM coordinates in metres.
+        UTM coordinates in meters.
     zone : int
         UTM zone.
     south : bool, default False
@@ -231,7 +232,7 @@ def is_geographic_crs(crs):
         True for EPSG codes 4000-4999 (e.g. 4326 WGS84, 4269 NAD83).
     """
     # EPSG code if known.
-    epsg = raster.epsg_from_crs(crs)
+    epsg = geotiff_io.epsg_from_crs(crs)
     return epsg is not None and 4000 <= epsg < 5000
 
 
@@ -287,7 +288,7 @@ def compute_common_grid(rasters, resolution=None):
         Inputs (data or header-only); the first one defines the output
         CRS.
     resolution : float, optional
-        Output pixel size in CRS units (metres for UTM). Defaults to the
+        Output pixel size in CRS units (meters for UTM). Defaults to the
         coarsest native pixel size among the inputs.
 
     Returns
@@ -317,7 +318,7 @@ def compute_common_grid(rasters, resolution=None):
         if same_crs(r.crs, ref.crs):
             # Bounds are already in the reference CRS.
             boxes.append(r.bounds)
-        elif raster.rasterio is not None:
+        elif geotiff_io.rasterio is not None:
             # Reproject the bounds with rasterio (optional dependency).
             from rasterio.warp import transform_bounds
             boxes.append(transform_bounds(r.crs, ref.crs, *r.bounds))
@@ -358,7 +359,7 @@ def padded_grid_at_resolution(transform, shape, resolution, margin_cells=2):
     shape : tuple of int
         ``(rows, cols)`` of the analysis grid.
     resolution : float
-        Pixel size of the new grid (metres).
+        Pixel size of the new grid (meters).
     margin_cells : int, default 2
         Extra cells of the new grid added on every side.
 
@@ -371,9 +372,9 @@ def padded_grid_at_resolution(transform, shape, resolution, margin_cells=2):
     """
     # Analysis grid origin and pixel size.
     x0, dx, _, y0, _, dy = transform
-    # Extent of the analysis grid in metres.
+    # Extent of the analysis grid in meters.
     width, height = shape[1] * abs(dx), shape[0] * abs(dy)
-    # Margin in metres.
+    # Margin in meters.
     m = margin_cells * resolution
     # Cells needed to cover the extent plus a margin on both sides.
     cols = int(math.ceil((width + 2 * m) / resolution))
@@ -385,8 +386,8 @@ def padded_grid_at_resolution(transform, shape, resolution, margin_cells=2):
 # --------------------------------------------------------------------------
 # Sampling helpers
 # --------------------------------------------------------------------------
-def _pixel_centre_coords(transform, shape, r0, r1):
-    """Return map coordinates of the pixel centres in rows ``r0:r1``.
+def _pixel_center_coords(transform, shape, r0, r1):
+    """Return map coordinates of the pixel centers in rows ``r0:r1``.
 
     Parameters
     ----------
@@ -400,13 +401,13 @@ def _pixel_centre_coords(transform, shape, r0, r1):
     Returns
     -------
     x : numpy.ndarray
-        Map x of every centre, shape ``(r1 - r0, cols)``.
+        Map x of every center, shape ``(r1 - r0, cols)``.
     y : numpy.ndarray
-        Map y of every centre, shape ``(r1 - r0, cols)``.
+        Map y of every center, shape ``(r1 - r0, cols)``.
     """
     # Target origin and pixel size.
     x0, dx, _, y0, _, dy = transform
-    # x of every column centre and y of every row centre.
+    # x of every column center and y of every row center.
     xs = x0 + (np.arange(shape[1]) + 0.5) * dx
     ys = y0 + (np.arange(r0, r1) + 0.5) * dy
     # Broadcast to 2-D coordinate grids.
@@ -426,15 +427,15 @@ def _fractional_pixel_index(src, x, y):
     Returns
     -------
     rows : numpy.ndarray
-        Fractional row positions; 0 is the centre of the first row.
+        Fractional row positions; 0 is the center of the first row.
     cols : numpy.ndarray
-        Fractional column positions; 0 is the centre of the first
+        Fractional column positions; 0 is the center of the first
         column.
     """
     # Source origin and pixel size.
     sx0, sdx, _, sy0, _, sdy = src.transform
     # Distance in pixels from the origin, minus half a pixel so integer
-    # values fall on pixel centres.
+    # values fall on pixel centers.
     return (y - sy0) / sdy - 0.5, (x - sx0) / sdx - 0.5
 
 
@@ -543,7 +544,7 @@ def resample(src, transform, shape, crs=None, method="average",
     crs : object
         CRS of the target grid from :func:`compute_common_grid`.
     method : {"average", "bilinear", "nearest"}
-        ``average`` is the mean of all source pixels whose centres fall in
+        ``average`` is the mean of all source pixels whose centers fall in
         a target pixel (bilinear where none do, i.e. when upsampling); use
         it for intensities. ``nearest`` keeps the dtype (classes, masks);
         ``bilinear`` suits smooth fields such as slope.
@@ -573,14 +574,14 @@ def resample(src, transform, shape, crs=None, method="average",
     if method == "average":
         averaged = _block_average(src, transform, shape, strip_rows)
         return Raster(averaged, tuple(transform), crs, float("nan"))
-    # Nearest / bilinear: sample at the target pixel centres strip by
+    # Nearest / bilinear: sample at the target pixel centers strip by
     # strip to bound memory.
     dtype, fill = _output_dtype_and_fill(src, method)
     out = np.empty(shape, dtype=dtype)
     for r0 in range(0, shape[0], strip_rows):
         r1 = min(shape[0], r0 + strip_rows)
-        # Target centres, then their positions in the source.
-        x, y = _pixel_centre_coords(transform, shape, r0, r1)
+        # Target centers, then their positions in the source.
+        x, y = _pixel_center_coords(transform, shape, r0, r1)
         rows, cols = _fractional_pixel_index(src, x, y)
         out[r0:r1] = _sample_at_positions(src, rows, cols, method, dtype,
                                           fill)
@@ -598,7 +599,7 @@ def resample_streaming(header, read_rows, transform, shape,
     The target grid is processed in strips of ``strip_rows`` rows. For
     each strip only the source rows it covers (plus a one-row margin) are
     read, converted by ``read_rows`` and resampled with the same code as
-    :func:`resample`. Every source pixel centre falls in exactly one
+    :func:`resample`. Every source pixel center falls in exactly one
     target strip, so ``average`` gives identical results to the in-memory
     version. Peak memory is set by one source block, not by the source
     image.
@@ -606,7 +607,7 @@ def resample_streaming(header, read_rows, transform, shape,
     Parameters
     ----------
     header : Raster
-        Header of the source (from :func:`raster.read_raster_header`).
+        Header of the source (from :func:`geotiff_io.read_raster_header`).
     read_rows : callable
         ``read_rows(r0, r1)`` returns source rows ``r0:r1`` as float32
         with NaN for invalid pixels (e.g. calibrated sigma0).
@@ -666,9 +667,9 @@ def resample_streaming(header, read_rows, transform, shape,
 
 
 def _block_average(src, transform, shape, strip_rows):
-    """Average the valid source pixels whose centres fall in each target.
+    """Average the valid source pixels whose centers fall in each target.
 
-    Target pixels that contain no source pixel centre (when upsampling)
+    Target pixels that contain no source pixel center (when upsampling)
     are filled by bilinear interpolation.
 
     Parameters
@@ -696,13 +697,13 @@ def _block_average(src, transform, shape, strip_rows):
     counts = np.zeros(h * w, dtype=np.float64)
     # Usable source pixels.
     valid = src.valid_mask()
-    # Target column of every source column centre.
+    # Target column of every source column center.
     xs = sx0 + (np.arange(src.shape[1]) + 0.5) * sdx
     tc = np.floor((xs - x0) / dx).astype(np.int64)
     col_ok = (tc >= 0) & (tc < w)
     for r0 in range(0, src.shape[0], strip_rows):
         r1 = min(src.shape[0], r0 + strip_rows)
-        # Target row of every source row centre in this block.
+        # Target row of every source row center in this block.
         ys = sy0 + (np.arange(r0, r1) + 0.5) * sdy
         tr = np.floor((ys - y0) / dy).astype(np.int64)
         row_ok = (tr >= 0) & (tr < h)
@@ -718,7 +719,7 @@ def _block_average(src, transform, shape, strip_rows):
     # Mean where at least one pixel contributed, NaN elsewhere.
     out = np.where(counts > 0, sums / np.maximum(counts, 1), np.nan)
     out = out.reshape(shape).astype(np.float32)
-    # Target pixels without a source centre (upsampling): interpolate.
+    # Target pixels without a source center (upsampling): interpolate.
     empty = counts.reshape(shape) == 0
     if empty.any():
         interpolated = resample(src, transform, shape, src.crs, "bilinear",
@@ -734,7 +735,7 @@ def warp_lonlat_to_utm(src, transform, shape, crs, method="nearest",
                        strip_rows=512):
     """Sample a latitude/longitude raster onto a UTM grid.
 
-    Each target pixel centre is unprojected to latitude/longitude with
+    Each target pixel center is unprojected to latitude/longitude with
     :func:`utm_to_latlon` and the source is sampled there.
 
     Parameters
@@ -768,13 +769,13 @@ def warp_lonlat_to_utm(src, transform, shape, crs, method="nearest",
         raise ValueError(
             "warp_lonlat_to_utm supports 'nearest' and 'bilinear'")
     # Projection parameters of the target grid.
-    zone, south = utm_zone_from_epsg(raster.epsg_from_crs(crs))
+    zone, south = utm_zone_from_epsg(geotiff_io.epsg_from_crs(crs))
     dtype, fill = _output_dtype_and_fill(src, method)
     out = np.empty(shape, dtype=dtype)
     for r0 in range(0, shape[0], strip_rows):
         r1 = min(shape[0], r0 + strip_rows)
-        # UTM centres of the strip, then their lat / lon.
-        e, n = _pixel_centre_coords(transform, shape, r0, r1)
+        # UTM centers of the strip, then their lat / lon.
+        e, n = _pixel_center_coords(transform, shape, r0, r1)
         lat, lon = utm_to_latlon(e, n, zone, south)
         # Positions in the geographic source (x = lon, y = lat).
         rows, cols = _fractional_pixel_index(src, lon, lat)
@@ -844,7 +845,7 @@ def _rasterio_reproject(src, transform, shape, crs,
         If rasterio is not installed.
     """
     # Without GDAL there is no general reprojection.
-    if raster.rasterio is None:
+    if geotiff_io.rasterio is None:
         raise ValueError("reprojection between these CRSs requires "
                          "rasterio (pip install rasterio)")
     # Local imports: optional dependency.

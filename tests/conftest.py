@@ -7,17 +7,17 @@ intensity), so every expected value in the tests is known exactly.
 # Capella-style metadata
 import json
 
-# Array maths
+# Array math
 import numpy as np
 
 # Fixtures
 import pytest
 
-# GeoTIFF writer
-from capella_flood import raster
+# Building blocks under test
+from capella_flood.core import geotiff_io
 
 # Raster types
-from capella_flood.raster import Raster, TiffCRS, build_epsg_geokeys
+from capella_flood.core.geotiff_io import Raster, TiffCRS, build_epsg_geokeys
 
 # UTM zone 15N, a plausible Gulf Coast CRS
 UTM_EPSG = 32615
@@ -108,7 +108,7 @@ def write_capella_geo(path, sigma0, scale_factor, transform, **meta_kwargs):
         dn, transform, TiffCRS(build_epsg_geokeys(UTM_EPSG)), None, meta
     )
     # GeoTIFF on disk
-    raster.write_raster(path, r, backend="tifffile")
+    geotiff_io.write_raster(path, r, backend="tifffile")
     return path
 
 
@@ -122,7 +122,7 @@ def write_float(path, data, transform, nodata=float("nan")):
         nodata,
     )
     # GeoTIFF on disk
-    raster.write_raster(path, r, backend="tifffile")
+    geotiff_io.write_raster(path, r, backend="tifffile")
     return path
 
 
@@ -138,7 +138,7 @@ def write_geographic(path, data, lon0, lat0, step, nodata=None, epsg=4326):
         nodata,
     )
     # Deflate-compressed GeoTIFF
-    raster.write_raster(path, r, backend="tifffile")
+    geotiff_io.write_raster(path, r, backend="tifffile")
     return path
 
 
@@ -179,7 +179,7 @@ def no_internet(monkeypatch):
         # Local mock servers
         return real_urlopen(request, *args, **kwargs)
 
-    # Applies to capella_flood.ancillary too
+    # Applies to capella_flood.core.terrain_slope too
     monkeypatch.setattr(urllib.request, "urlopen", guarded)
 
 

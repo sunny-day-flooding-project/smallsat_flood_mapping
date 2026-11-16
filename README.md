@@ -14,7 +14,7 @@ added to the published method:
   given as a list or range. One flood map is made per combination.
 * **Scoring against observations.** The sweep's maps are ranked against
   shapefiles of flooding seen on the ground (e.g. reported road and yard
-  flooding), and the results are analysed in a set of figures.
+  flooding), and the results are analyzed in a set of figures.
 
 > Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H., Moradkhani, H. (2023).
 > Fast flood extent monitoring with SAR change detection using Google Earth
@@ -28,9 +28,9 @@ added to the published method:
 1. [How the pieces fit together](#how-the-pieces-fit-together)
 2. [Installation](#installation)
 3. [Worked example (start here)](#worked-example-start-here)
-4. [Stage 1 – Map: `workflow`](#stage-1--map-workflow)
-5. [Stage 2 – Score: `overlap`](#stage-2--score-overlap)
-6. [Stage 3 – Analyse: figures and agreement maps](#stage-3--analyse-figures-and-agreement-maps)
+4. [Stage 1 – Map flooding: `stage1_map_flooding`](#stage-1--map-flooding-stage1_map_flooding)
+5. [Stage 2 – Score the maps: `stage2_score_maps`](#stage-2--score-the-maps-stage2_score_maps)
+6. [Stage 3 – Analyze: figures and agreement maps](#stage-3--analyze-figures-and-agreement-maps)
 7. [Method details](#method-details)
 8. [Code guide](#code-guide)
 9. [Replicating the paper, and differences from it](#replicating-the-paper-and-differences-from-it)
@@ -42,41 +42,71 @@ added to the published method:
 
 ## How the pieces fit together
 
-Everything is run as command-line programs (`python -m capella_flood.<name>`).
-There are **three stages**. Each stage reads the folder the previous one wrote.
+The work happens in **three stages**, run in order. Each stage is one program
+(`python -m capella_flood.<program>`) whose file name starts with its stage
+number, and each stage reads the folder the previous one wrote.
 
 ```text
- INPUTS                         STAGE 1: MAP                      OUTPUT FOLDER
- pre-flood scan(s)  ─┐
- post-flood scan(s) ─┼─▶  python -m capella_flood.workflow  ─▶  results/<event>/
- config.yaml        ─┘        config.yaml                          maps/flood_<params>.tif  (one per combination)
-                                                                   sweep_results.csv, run.log, intermediates
-
- observed-flooding              STAGE 2: SCORE
- shapefiles         ───────▶  python -m capella_flood.overlap   ─▶  results/<event>/overlap/
-                                  results/<event> --shapefiles ...   overlap_all.csv, top_*.csv, front_*.csv
-
-                                STAGE 3: ANALYSE (any order, all optional)
-                              python -m capella_flood.sensitivity  ─▶  overlap/figures/fig1–fig6
-                              python -m capella_flood.consensus    ─▶  overlap/consensus_*.tif / .png / .csv
-                              python -m capella_flood.diagnostics  ─▶  overlap/figures/fig7–fig10
- C-CAP rasters,               python -m capella_flood.landcover    ─▶  overlap/figures/fig11–fig12
- road centerlines   ───────▶      (each takes results/<event>/overlap)
+STAGE 1  MAP FLOODING          stage1_map_flooding          scans + config.yaml
+         one flood map per parameter setting                  -> results/<event>/
+                │
+                ▼
+STAGE 2  SCORE THE MAPS        stage2_score_maps            + observed-flooding shapefiles
+         rank the maps against what people saw                -> results/<event>/overlap/
+                │
+                ▼
+STAGE 3  ANALYZE (any order, all optional; each reads results/<event>/overlap/)
+   3a    stage3a_sensitivity_figures   figures 1-6:   which parameters matter
+   3b    stage3b_consensus_map         agreement map of the best maps
+   3c    stage3c_diagnostic_figures    figures 7-10:  what the observations can tell
+   3d    stage3d_landcover_figures     figures 11-12: land cover and flooded roads
+                                       (+ C-CAP rasters, road centerlines)
 ```
 
-### Which command answers which question?
+### Repository layout
 
-| Command | Question it answers | Reads | Writes |
+```text
+capella_flood/
+  stage1_map_flooding.py          STAGE 1 program: scans -> flood maps (parameter sweep)
+  stage2_score_maps.py            STAGE 2 program: score and rank maps against observations
+  stage3a_sensitivity_figures.py  STAGE 3 program: figures 1-6 (parameter sensitivity)
+  stage3b_consensus_map.py        STAGE 3 program: agreement map of the best maps
+  stage3c_diagnostic_figures.py   STAGE 3 program: figures 7-10 (observation diagnostics)
+  stage3d_landcover_figures.py    STAGE 3 program: figures 11-12 (land cover, road profiles)
+  core/                           building blocks; never run directly
+    geotiff_io.py                   read/write GeoTIFFs; calibrate Capella pixels to sigma0
+    analysis_grid.py                common grid of the scans; resampling; UTM <-> lat/lon
+    flood_index.py                  the NDFI method: composites, index, threshold, masks
+    permanent_water.py              mask of normal (non-flood) water: NHD, shapefiles, rasters
+    terrain_slope.py                slope from downloaded elevation tiles
+    download_cache.py               download a file once and reuse it
+    reference_agreement.py          agreement with a reference flood map (optional)
+    shapefile_io.py                 read shapefiles; burn them onto the grid
+    observation_scoring.py          presence-only scores (hit / false-alarm rates), ranking
+    sweep_parameters.py             names, labels and file-name tags of the swept parameters
+    scored_maps.py                  read stage 2 results back in for stage 3
+    statistics.py                   sensitivity indices, ROC AUC, Firth logistic fit
+    plot_style.py                   shared figure colors, style and map helpers
+    run_logging.py                  console and log-file logging
+tests/                            one test file per module (test_<module>.py)
+sea_level.yaml                    configuration of the September 2025 Core Sound event
+setup.cfg                         lint settings (PEP 8, numpy docstrings)
+```
+
+### Which program answers which question?
+
+| Program | Question it answers | Reads | Writes |
 |---|---|---|---|
-| `workflow` | *Where did it flood, for every parameter setting?* | YAML config, scans | `results/<event>/` |
-| `overlap` | *Which settings agree best with what people saw?* | `results/<event>/maps/`, shapefiles | `results/<event>/overlap/` |
-| `sensitivity` | *Which parameters matter, and how flat is the optimum?* (figs 1–6) | `overlap/overlap_all.csv` | `overlap/figures/` |
-| `consensus` | *Where do the best settings agree? Does combining them help?* | `overlap/`, maps, shapefiles | `overlap/consensus_*` |
-| `diagnostics` | *Is flooding separable in the signal? What size can be seen? Is the ranking stable?* (figs 7–10) | `overlap/`, maps, intermediates | `overlap/figures/` |
-| `landcover` | *What land cover is the unreported flooding on? What does a flooded road look like in the radar?* (figs 11–12) | `overlap/`, C-CAP rasters, centerlines | `overlap/figures/` |
+| `stage1_map_flooding` | *Where did it flood, for every parameter setting?* | YAML config, scans | `results/<event>/` |
+| `stage2_score_maps` | *Which settings agree best with what people saw?* | `results/<event>/maps/`, shapefiles | `results/<event>/overlap/` |
+| `stage3a_sensitivity_figures` | *Which parameters matter, and how flat is the optimum?* (figs 1–6) | `overlap/overlap_all.csv` | `overlap/figures/` |
+| `stage3b_consensus_map` | *Where do the best settings agree? Does combining them help?* | `overlap/`, maps, shapefiles | `overlap/consensus_*` |
+| `stage3c_diagnostic_figures` | *Is flooding separable in the signal? What size can be seen? Is the ranking stable?* (figs 7–10) | `overlap/`, maps, intermediates | `overlap/figures/` |
+| `stage3d_landcover_figures` | *What land cover is the unreported flooding on? What does a flooded road look like in the radar?* (figs 11–12) | `overlap/`, C-CAP rasters, centerlines | `overlap/figures/` |
 
 Every program prints `--help` with all options, and writes a timestamped log
-(`run.log` or `overlap.log`) next to its outputs.
+(`run.log` or `overlap.log`) next to its outputs. (Stage 2's output folder is
+called `overlap/` because it measures the overlap of maps and observations.)
 
 ---
 
@@ -93,11 +123,11 @@ python -m pytest                    # ~120 tests, about 10 s, no internet needed
 ```
 
 * `rasterio` is strongly recommended: it reads the compressed elevation tiles
-  the workflow downloads, and reads windows of large files efficiently. Without
+  stage 1 downloads, and reads windows of large files efficiently. Without
   it, install `imagecodecs`.
 * The road centerlines in `data/CarteretGIS.CARTERET.Centerlines` are in NC
-  State Plane (feet), so **`landcover` needs `pyproj`**.
-* The first `workflow` run downloads permanent-water polygons (USGS NHDPlus HR)
+  State Plane (feet), so **stage 3d needs `pyproj`**.
+* The first stage 1 run downloads permanent-water polygons (USGS NHDPlus HR)
   and elevation tiles (USGS 3DEP) and caches them in `~/.cache/capella_flood`.
   Later runs reuse the cache.
 
@@ -113,9 +143,9 @@ data/
   CAPELLA_C15_SP_GEO_HH_20251229154422_20251229154449.tif   pre-flood (normal conditions) scan
   CAPELLA_C17_SP_GEO_HH_20250912181840_20250912181848.tif   post-flood scan
   2021_ccap_v2_water_nc_J1488422/      NOAA C-CAP 1 m water tiles (extra permanent water)
-  2021_CCAP_J1488423/                  NOAA C-CAP 30 m land cover        (landcover only)
-  2021_ccap_v2_impervious_nc_J1488424/ NOAA C-CAP 1 m impervious         (landcover only)
-  CarteretGIS.CARTERET.Centerlines/    road centerlines                  (landcover only)
+  2021_CCAP_J1488423/                  NOAA C-CAP 30 m land cover        (stage 3d only)
+  2021_ccap_v2_impervious_nc_J1488424/ NOAA C-CAP 1 m impervious         (stage 3d only)
+  CarteretGIS.CARTERET.Centerlines/    road centerlines                  (stage 3d only)
   road_flooding/Road_Flooding.shp      observed road flooding
   yard_flooding/Yard_Flooding.shp      observed yard flooding
 ```
@@ -124,17 +154,17 @@ Run the three stages from the repository root:
 
 ```bash
 # Stage 1 – map: one flood map per parameter combination (needs write_maps: all)
-python -m capella_flood.workflow sea_level.yaml
+python -m capella_flood.stage1_map_flooding sea_level.yaml
 
 # Stage 2 – score the maps against the observations
-python -m capella_flood.overlap results/sept2025_decNoFlood \
+python -m capella_flood.stage2_score_maps results/sept2025_decNoFlood \
     --shapefiles data/road_flooding data/yard_flooding --top 20 -w 2.5
 
-# Stage 3 – analyse (any of these, in any order)
-python -m capella_flood.sensitivity results/sept2025_decNoFlood/overlap -w 2.5
-python -m capella_flood.consensus   results/sept2025_decNoFlood/overlap --top 20 -w 2.5
-python -m capella_flood.diagnostics results/sept2025_decNoFlood/overlap -w 2.5
-python -m capella_flood.landcover   results/sept2025_decNoFlood/overlap \
+# Stage 3 – analyze (any of these, in any order)
+python -m capella_flood.stage3a_sensitivity_figures results/sept2025_decNoFlood/overlap -w 2.5
+python -m capella_flood.stage3b_consensus_map   results/sept2025_decNoFlood/overlap --top 20 -w 2.5
+python -m capella_flood.stage3c_diagnostic_figures results/sept2025_decNoFlood/overlap -w 2.5
+python -m capella_flood.stage3d_landcover_figures   results/sept2025_decNoFlood/overlap \
     --landcover data/2021_CCAP_J1488423 \
     --impervious data/2021_ccap_v2_impervious_nc_J1488424 \
     --centerlines data/CarteretGIS.CARTERET.Centerlines
@@ -147,41 +177,41 @@ leave it out for the default (TSS, `W = 1`).
 To start a **new event**, write a commented template and edit the scan paths:
 
 ```bash
-python -m capella_flood.workflow --example my_event.yaml
+python -m capella_flood.stage1_map_flooding --example my_event.yaml
 ```
 
 ### Requirements between stages
 
 | Later stage needs | Set in stage 1 config | Default |
 |---|---|---|
-| `overlap` needs a map per combination | `outputs.write_maps: all` | `best` |
-| `diagnostics` fig 7 and `landcover` need `ndfi_raw.tif`, `ndfi_norm_r*.tif`, `mean_before.tif`, `min_after_normalized.tif` | `outputs.write_intermediates: true` | `true` |
-| `sensitivity` needs `focal_radius_m`, `k` and `min_area_m2` each swept over 2+ values | `sweep:` | single values |
+| Stage 2 needs a map per combination | `outputs.write_maps: all` | `best` |
+| Stage 3c (fig 7) and 3d need `ndfi_raw.tif`, `ndfi_norm_r*.tif`, `mean_before.tif`, `min_after_normalized.tif` | `outputs.write_intermediates: true` | `true` |
+| Stage 3a needs `focal_radius_m`, `k` and `min_area_m2` each swept over 2+ values | `sweep:` | single values |
 
 ---
 
-## Stage 1 – Map: `workflow`
+## Stage 1 – Map flooding: `stage1_map_flooding`
 
 ```bash
-python -m capella_flood.workflow config.yaml        # run
-python -m capella_flood.workflow --example new.yaml # write a commented template
-python -m capella_flood.workflow config.yaml -v     # also log every file written
+python -m capella_flood.stage1_map_flooding config.yaml        # run
+python -m capella_flood.stage1_map_flooding --example new.yaml # write a commented template
+python -m capella_flood.stage1_map_flooding config.yaml -v     # also log every file written
 ```
 
 ### What it does
 
 The run is logged as eight numbered steps (`[1/8]` … `[8/8]`):
 
-| Step | What happens | Why | Module |
+| Step | What happens | Why | Code (in `core/` unless noted) |
 |---|---|---|---|
-| 1 | Read each scan's header and Capella metadata; check the geometries match | Different incidence angles / look sides mimic change | `raster` |
-| 2 | Define the analysis grid: the overlap of the scans at `resolution_m` | A pixel-wise index needs one common grid | `grid` |
-| 3 | Calibrate each scan to σ⁰ = (scale_factor · DN)² and **block-average** it onto the grid (streamed, never loaded whole); mean of pre scans, min of post scans | Calibration makes scans comparable; averaging reduces speckle | `raster`, `grid`, `ndfi` |
-| 4 | Build the **permanent-water** mask (vector outlines) and **slope** (DEM) on the grid | Only *new* water is flood; steep terrain is unreliable | `water`, `ancillary` |
-| 5 | Remove the scene-wide brightness offset between the scans, then compute the NDFI | Calibration differences would shift every NDFI value | `ndfi` |
-| 6 | Load the optional reference flood map | Enables the agreement metrics | `evaluate` |
-| 7 | **Sweep**: focal mean of the NDFI → rescale to [0, 1] → threshold `mean ± k·std` → remove water and steep pixels → drop regions below the minimum area | The paper's method, for every parameter combination | `ndfi`, `workflow` |
-| 8 | Pick the best map (with a reference) and write the summary | | `workflow` |
+| 1 | Read each scan's header and Capella metadata; check the geometries match | Different incidence angles / look sides mimic change | `geotiff_io` |
+| 2 | Define the analysis grid: the overlap of the scans at `resolution_m` | A pixel-wise index needs one common grid | `analysis_grid` |
+| 3 | Calibrate each scan to σ⁰ = (scale_factor · DN)² and **block-average** it onto the grid (streamed, never loaded whole); mean of pre scans, min of post scans | Calibration makes scans comparable; averaging reduces speckle | `geotiff_io`, `analysis_grid`, `flood_index` |
+| 4 | Build the **permanent-water** mask (vector outlines) and **slope** (DEM) on the grid | Only *new* water is flood; steep terrain is unreliable | `permanent_water`, `terrain_slope` |
+| 5 | Remove the scene-wide brightness offset between the scans, then compute the NDFI | Calibration differences would shift every NDFI value | `flood_index` |
+| 6 | Load the optional reference flood map | Enables the agreement metrics | `reference_agreement` |
+| 7 | **Sweep**: focal mean of the NDFI → rescale to [0, 1] → threshold `mean ± k·std` → remove water and steep pixels → drop regions below the minimum area | The paper's method, for every parameter combination | `flood_index`, `stage1_map_flooding` |
+| 8 | Pick the best map (with a reference) and write the summary | | `stage1_map_flooding` |
 
 ### Inputs
 
@@ -227,7 +257,7 @@ sweep:                          # single value, list, or {start, stop, step} (in
   k: {start: 0.5, stop: 2.0, step: 0.1}   # eq. (4) coefficient; paper: 1.5
   min_area_m2: [500, 1000, 2500]          # minimum flood region; paper: 2500 m²
   max_slope_deg: 5              # slope mask; paper: 5
-  water_buffer_m: 0             # grow (+) / shrink (-) the permanent-water mask, metres
+  water_buffer_m: 0             # grow (+) / shrink (-) the permanent-water mask, meters
 
 ancillary:
   cache_dir: ~/.cache/capella_flood
@@ -246,7 +276,7 @@ outputs:
 ```
 
 **Sweep cost.** All combinations are evaluated. The NDFI is smoothed once per
-radius and flood regions are labelled once per threshold, so extra
+radius and flood regions are labeled once per threshold, so extra
 `min_area_m2` values cost almost nothing; extra radii are the expensive axis.
 With `write_maps: all` each combination also writes one compressed map.
 
@@ -272,10 +302,10 @@ Without a reference there is no objective "best" map: use stage 2.
 
 ---
 
-## Stage 2 – Score: `overlap`
+## Stage 2 – Score the maps: `stage2_score_maps`
 
 ```bash
-python -m capella_flood.overlap results/event1 \
+python -m capella_flood.stage2_score_maps results/event1 \
     --shapefiles data/road_flooding data/yard_flooding --top 20
 ```
 
@@ -291,8 +321,8 @@ required), and a `run` column identifies each map's folder.
 The same function is available from Python:
 
 ```python
-from capella_flood import overlap
-summary = overlap.score_and_rank_maps(
+from capella_flood import stage2_score_maps
+summary = stage2_score_maps.score_and_rank_maps(
     ["results/event1"], ["data/road_flooding", "data/yard_flooding"],
     top=5, rank_by="TSS", combine="mean")
 summary["rankings"]["Road_Flooding"][0]      # best combination for road flooding
@@ -307,8 +337,8 @@ summary["rankings"]["Road_Flooding"][0]      # best combination for road floodin
   Mercator (the ArcGIS Online default) and WGS84/NAD83 UTM work without extra
   packages; others need `pyproj`. Use `--shapefile-epsg` when the `.prj` is
   missing.
-* **Rasterization:** a pixel belongs to a polygon if its centre is inside it
-  (holes are respected). A polygon too small to contain any pixel centre still
+* **Rasterization:** a pixel belongs to a polygon if its center is inside it
+  (holes are respected). A polygon too small to contain any pixel center still
   counts through the pixels under its vertices.
 
 ### Scores
@@ -426,17 +456,17 @@ Ties are broken by the lower false-alarm rate, then by file name.
 
 ---
 
-## Stage 3 – Analyse: figures and agreement maps
+## Stage 3 – Analyze: figures and agreement maps
 
 All four programs take the overlap folder from stage 2. They need
 `matplotlib`. Figures are written as vector PDF and 300-dpi PNG (`--formats`
 for others), each with a CSV of the data behind it.
 
-### `sensitivity` — figures 1–6: how the score depends on the parameters
+### Stage 3a: `stage3a_sensitivity_figures` — figures 1–6: how the score depends on the parameters
 
 ```bash
-python -m capella_flood.sensitivity results/event1/overlap            # TSS
-python -m capella_flood.sensitivity results/event1/overlap -w 2.5     # hit − 2.5 × false alarm
+python -m capella_flood.stage3a_sensitivity_figures results/event1/overlap            # TSS
+python -m capella_flood.stage3a_sensitivity_figures results/event1/overlap -w 2.5     # hit − 2.5 × false alarm
 ```
 
 | Figure | Shows | Question it answers |
@@ -444,7 +474,7 @@ python -m capella_flood.sensitivity results/event1/overlap -w 2.5     # hit − 
 | `fig1_response_surfaces` | Score over focal radius r × threshold k, one panel per minimum area, one row per layer; best cell ringed | Where is the good region, and how flat is it? |
 | `fig2_profiles` | For each value of r, k and minimum area: the best map with that value fixed | How much is lost if a parameter is fixed and the others re-tuned? |
 | `fig3_variance_decomposition` | First-order and total sensitivity indices of each swept parameter | Which parameter controls the result, alone and through interactions? |
-| `fig4_tradeoff` | Hit vs false-alarm rate for every map, coloured by k, with the Pareto front and the picks for W = 1, 2, 3 | What does each weighting give up? |
+| `fig4_tradeoff` | Hit vs false-alarm rate for every map, colored by k, with the Pareto front and the picks for W = 1, 2, 3 | What does each weighting give up? |
 | `fig5_weight_sensitivity` | The winning map's rates and parameters as W increases | Over which range of W does a choice stay optimal? |
 | `fig6_layer_agreement` | Road-flooding score against yard-flooding score for every map | Do the same settings serve both kinds of observation? |
 
@@ -455,11 +485,11 @@ profile plot shows the best map at each value rather than a median, which would
 mostly reflect the extreme values of k. Rows of `overlap_all.csv` without a
 sweep threshold come from an earlier run and are dropped with a warning.
 
-### `consensus` — agreement map of the best maps
+### Stage 3b: `stage3b_consensus_map` — agreement map of the best maps
 
 ```bash
-python -m capella_flood.consensus results/event1/overlap --top 20 -w 2.5
-python -m capella_flood.consensus results/event1/overlap --top 10 --ranking Road_Flooding
+python -m capella_flood.stage3b_consensus_map results/event1/overlap --top 20 -w 2.5
+python -m capella_flood.stage3b_consensus_map results/event1/overlap --top 10 --ranking Road_Flooding
 ```
 
 Counts, for every pixel, how many of the top *N* maps of a ranking flag it as
@@ -477,11 +507,11 @@ thresholded agreement map scores better than the best single map, combining
 settings is more reliable than picking one. Features no top map detects show
 where the method reaches its limits (e.g. roads under canopy or in radar shadow).
 
-### `diagnostics` — figures 7–10: testing the observations themselves
+### Stage 3c: `stage3c_diagnostic_figures` — figures 7–10: testing the observations themselves
 
 ```bash
-python -m capella_flood.diagnostics results/event1/overlap -w 2.5
-python -m capella_flood.diagnostics results/event1/overlap --ranking Road_Flooding --top 20 --weights 1 2.5 3
+python -m capella_flood.stage3c_diagnostic_figures results/event1/overlap -w 2.5
+python -m capella_flood.stage3c_diagnostic_figures results/event1/overlap --ranking Road_Flooding --top 20 --weights 1 2.5 3
 ```
 
 | Figure | Shows | Question it answers |
@@ -499,10 +529,10 @@ uses Firth's bias-reduced logistic regression (Firth 1993; Heinze and Schemper
 bootstrap interval. In the ranking bootstrap, each map's false-alarm rate is
 kept fixed. `--seed` makes the resampling reproducible (default 0).
 
-### `landcover` — figures 11–12: land cover and road cross-sections
+### Stage 3d: `stage3d_landcover_figures` — figures 11–12: land cover and road cross-sections
 
 ```bash
-python -m capella_flood.landcover results/event1/overlap \
+python -m capella_flood.stage3d_landcover_figures results/event1/overlap \
     --landcover data/2021_CCAP_J1488423 \
     --impervious data/2021_ccap_v2_impervious_nc_J1488424 \
     --centerlines data/CarteretGIS.CARTERET.Centerlines
@@ -577,7 +607,7 @@ offset per scene, is this package's choice.
 
 Permanent water (sea, sounds, rivers, ponds) is removed from the flood map
 because change detection should only report *new* water. The mask is built
-from **vector outlines** burned onto the analysis grid at pixel centres, so it
+from **vector outlines** burned onto the analysis grid at pixel centers, so it
 is as sharp as the grid. It does not depend on the SAR backscatter
 (wind-roughened water can be as bright as land at X-band) or on optical water
 indices (dark roofs and shadows can pass as water).
@@ -618,7 +648,7 @@ stage 2. Each value writes `permanent_water_w<buffer>.tif` for inspection.
 
 *Choosing a vector source.* NHDPlus HR was checked against a Capella scan of
 Core Sound: its shoreline sits within roughly 10–40 m of the water edge visible
-in the SAR. Global coastlines such as GSHHG can be off by a hundred metres or
+in the SAR. Global coastlines such as GSHHG can be off by a hundred meters or
 more. NOAA's Continually Updated Shoreline Product (CUSP) is more detailed but
 distributed as polylines, so use it with `seeds`.
 
@@ -639,89 +669,221 @@ be overridden (`water.nhd.url`, `dem.url_template`) if a provider moves them.
 
 ## Code guide
 
-The package is in [capella_flood/](capella_flood/). Every function has a
-numpy-style docstring, and the code is commented step by step. Start from the
-stage programs; they call the building blocks.
+The package is in [capella_flood/](capella_flood/) and is split in two:
 
-| Module | Role | Key functions / classes |
+* **Stage programs** (`stage1_…` to `stage3d_…`) are what you run. Each one
+  reads its inputs, calls the building blocks, writes its outputs and has a
+  command line. Read these first: their module docstring says where they fit,
+  and their main function walks through the steps in order.
+* **Building blocks** in [capella_flood/core/](capella_flood/core/) hold the
+  actual methods. They never read your configuration and are never run
+  directly, and no stage program imports another stage program.
+
+Every function has a numpy-style docstring, and each step of the code has a
+comment on the line above it.
+
+### Stage programs
+
+| File | Role | Main function | Other key functions |
+|---|---|---|---|
+| [stage1_map_flooding.py](capella_flood/stage1_map_flooding.py) | Config, the 8 logged steps, the sweep | `run_workflow` | `load_config`, `expand_sweep`, `run_sweep`, `inspect_sar_scan` |
+| [stage2_score_maps.py](capella_flood/stage2_score_maps.py) | Score every map, write the rankings | `score_and_rank_maps` | `find_flood_maps`, `load_sweep_rows_by_tag` |
+| [stage3a_sensitivity_figures.py](capella_flood/stage3a_sensitivity_figures.py) | Figures 1–6 | `make_figures` | `ScoredSweep`, `best_map_per_weight` |
+| [stage3b_consensus_map.py](capella_flood/stage3b_consensus_map.py) | Agreement map of the top maps | `build_consensus` | `draw_consensus_figure` |
+| [stage3c_diagnostic_figures.py](capella_flood/stage3c_diagnostic_figures.py) | Figures 7–10 | `make_figures` | `bootstrap_ranking` |
+| [stage3d_landcover_figures.py](capella_flood/stage3d_landcover_figures.py) | Figures 11–12 | `run_landcover_analysis` | `classify_land_cover`, `flood_by_category`, `cross_section_stats` |
+
+### Building blocks (`core/`)
+
+| File | Used by | Key functions / classes |
 |---|---|---|
-| [workflow.py](capella_flood/workflow.py) | **Stage 1** program: config, the 8 steps, the sweep | `run_workflow`, `load_config`, `expand_sweep`, `run_sweep`, `inspect_sar_scan`, `combination_tag` |
-| [overlap.py](capella_flood/overlap.py) | **Stage 2** program: scoring and ranking | `score_and_rank_maps`, `Observations`, `score_map`, `rank_rows`, `pareto_front`, `winning_weight_ranges` |
-| [sensitivity.py](capella_flood/sensitivity.py) | **Stage 3**, figs 1–6; shared plot style | `make_figures`, `ScoredSweep`, `sensitivity_indices`, `best_map_per_weight`, `apply_plot_style`, `save_figure` |
-| [consensus.py](capella_flood/consensus.py) | **Stage 3**, agreement map | `build_consensus`, `load_overlap_rows`, `select_top_rows`, `draw_consensus_figure` |
-| [diagnostics.py](capella_flood/diagnostics.py) | **Stage 3**, figs 7–10 | `make_figures`, `DiagnosticsContext`, `roc_auc`, `firth_logistic_fit`, `bootstrap_ranking` |
-| [landcover.py](capella_flood/landcover.py) | **Stage 3**, figs 11–12 | `run_landcover_analysis`, `classify_land_cover`, `flood_by_category`, `cross_section_stats` |
-| [ndfi.py](capella_flood/ndfi.py) | The image maths of the method | `TemporalComposite`, `compute_ndfi`, `estimate_radiometric_offset`, `focal_mean`, `minmax_normalize`, `compute_threshold`, `ConnectedRegions`, `encode_flood_map` |
-| [raster.py](capella_flood/raster.py) | GeoTIFF I/O and Capella calibration | `Raster`, `read_raster`, `read_raster_header`, `RowBlockReader`, `write_raster`, `convert_to_sigma0` |
-| [grid.py](capella_flood/grid.py) | Common grid, resampling, UTM projection | `compute_common_grid`, `resample`, `resample_streaming`, `warp_to_grid`, `latlon_to_utm`, `utm_to_latlon` |
-| [water.py](capella_flood/water.py) | Permanent-water mask | `build_water_masks`, `combined_water_mask`, `fetch_nhd_polygons`, `buffer_water_mask`, `sample_rasters_on_grid` |
-| [ancillary.py](capella_flood/ancillary.py) | Download cache, DEM mosaics, slope | `slope_on_grid`, `download_cached`, `mosaic_on_grid` |
-| [vector.py](capella_flood/vector.py) | Shapefile reading, reprojection, rasterization | `read_shapefile`, `transform_to_grid_crs`, `burn_polygons`, `burn_lines`, `rasterize_layer` |
-| [evaluate.py](capella_flood/evaluate.py) | Agreement with a reference flood map | `agreement_metrics`, `reference_from_mndwi`, `compute_mndwi` |
+| [geotiff_io.py](capella_flood/core/geotiff_io.py) | all | `Raster`, `read_raster`, `read_raster_header`, `RowBlockReader`, `write_raster`, `convert_to_sigma0` |
+| [analysis_grid.py](capella_flood/core/analysis_grid.py) | stage 1 | `compute_common_grid`, `resample`, `resample_streaming`, `warp_to_grid`, `latlon_to_utm`, `utm_to_latlon` |
+| [flood_index.py](capella_flood/core/flood_index.py) | stage 1 | `TemporalComposite`, `compute_ndfi`, `estimate_radiometric_offset`, `focal_mean`, `minmax_normalize`, `compute_threshold`, `ConnectedRegions`, `encode_flood_map` |
+| [permanent_water.py](capella_flood/core/permanent_water.py) | stage 1 | `build_water_masks`, `combined_water_mask`, `fetch_nhd_polygons`, `buffer_water_mask`, `sample_rasters_on_grid` |
+| [terrain_slope.py](capella_flood/core/terrain_slope.py) | stage 1 | `slope_on_grid`, `tile_urls`, `mosaic_on_grid` |
+| [download_cache.py](capella_flood/core/download_cache.py) | stage 1 | `download_cached`, `cache_path` |
+| [reference_agreement.py](capella_flood/core/reference_agreement.py) | stage 1 | `agreement_metrics`, `reference_from_mndwi`, `compute_mndwi` |
+| [shapefile_io.py](capella_flood/core/shapefile_io.py) | stages 1–3 | `read_shapefile`, `transform_to_grid_crs`, `burn_polygons`, `burn_lines`, `rasterize_layer` |
+| [sweep_parameters.py](capella_flood/core/sweep_parameters.py) | stages 1–3 | `SWEEP_KEYS`, `expand_sweep_spec`, `combination_tag`, `parse_combination_tag` |
+| [observation_scoring.py](capella_flood/core/observation_scoring.py) | stages 2–3 | `Observations`, `score_map`, `rank_rows`, `pareto_front`, `winning_weight_ranges` |
+| [scored_maps.py](capella_flood/core/scored_maps.py) | stage 3 | `ScoredRun`, `load_overlap_rows`, `select_top_rows`, `resolve_map_path` |
+| [statistics.py](capella_flood/core/statistics.py) | stage 3 | `sensitivity_indices`, `roc_auc`, `firth_logistic_fit` |
+| [plot_style.py](capella_flood/core/plot_style.py) | stage 3 | `apply_plot_style`, `save_figure`, `write_table_csv`, `draw_observation_outlines`, `add_scale_bar` |
+| [run_logging.py](capella_flood/core/run_logging.py) | all programs | `configure_console_logging`, `attach_log_file`, `detach_log_file` |
 
 <details>
-<summary><b>Renamed functions</b> (for scripts or notebooks written against the earlier names)</summary>
+<summary><b>Where did everything go?</b> (for scripts or notebooks written against the earlier layout)</summary>
 
-Names were changed to say what each function does. Behaviour, command-line
-options and configuration keys are unchanged.
+The files were renamed and regrouped, and many functions were renamed to say
+what they do. Behavior, command-line options, configuration keys and output
+files are unchanged.
 
-| Module | Old name | New name |
-|---|---|---|
-| `raster` | `read_header` | `read_raster_header` |
-| `raster` | `RowReader` (`.read`) | `RowBlockReader` (`.read_rows`) |
-| `raster` | `crs_epsg` | `epsg_from_crs` |
-| `raster` | `backend_name` | `select_backend` |
-| `raster` | `make_epsg_geokeys` | `build_epsg_geokeys` |
-| `raster` | `get_path` / `find_key` | `get_nested_value` / `find_nested_key` |
-| `raster` | `scale_factor` | `get_scale_factor` |
-| `raster` | `acquisition_summary` | `summarize_acquisition` |
-| `raster` | `compatibility_warnings` | `check_scan_compatibility` |
-| `raster` | `to_sigma0` | `convert_to_sigma0` |
-| `raster` | `TiffCRS.key` / `Raster.with_data` | `TiffCRS.geokey_value` / `Raster.copy_with_data` |
-| `grid` | `utm_forward` / `utm_inverse` | `latlon_to_utm` / `utm_to_latlon` |
-| `grid` | `central_meridian` | `utm_central_meridian` |
-| `grid` | `is_geographic` | `is_geographic_crs` |
-| `grid` | `common_grid` | `compute_common_grid` |
-| `grid` | `expand_grid` | `padded_grid_at_resolution` |
-| `grid` | `warp_geographic` | `warp_lonlat_to_utm` |
-| `ndfi` | `Composite` | `TemporalComposite` |
-| `ndfi` | `radiometric_offset` | `estimate_radiometric_offset` |
-| `ndfi` | `circular_kernel` | `make_circular_kernel` |
-| `ndfi` | `scene_stats` | `scene_mean_std` |
-| `ndfi` | `threshold_value` | `compute_threshold` |
-| `ndfi` | `slope_degrees` / `slope_ok_mask` | `slope_from_dem` / `gentle_slope_mask` |
-| `ndfi` | `Regions` (`.keep`, `.count`) | `ConnectedRegions` (`.mask_at_least`, `.count_at_least`) |
-| `ndfi` | `flood_map` | `encode_flood_map` |
-| `vector` | `read_prj` | `crs_from_prj` |
-| `vector` | `to_grid_crs` | `transform_to_grid_crs` |
-| `vector` | `_to_pixels` | `map_to_pixel` |
-| `vector` | `rasterize` | `rasterize_layer` |
-| `vector` | `grid_epsg` | `epsg_of_grid` |
-| `ancillary` | `fetch` | `download_cached` |
-| `ancillary` | `slope` | `slope_on_grid` |
-| `water` | `base_mask` / `water_masks` / `buffered` | `combined_water_mask` / `build_water_masks` / `buffer_water_mask` |
-| `water` | `nhd_query_url` / `nhd_polygons` | `build_nhd_query_url` / `fetch_nhd_polygons` |
-| `water` | `vector_water` / `file_water` | `water_from_vectors` / `water_from_rasters` |
-| `water` | `sample_rasters` / `_tif_list` / `NONE` | `sample_rasters_on_grid` / `list_tif_files` / `NODATA_CODE` |
-| `evaluate` | `mndwi` | `compute_mndwi` |
-| `workflow` | `parse_values` / `sweep_values` | `expand_sweep_spec` / `expand_sweep` |
-| `workflow` | `open_sar` / `load_sar` | `inspect_sar_scan` / `load_calibrated_scan` |
-| `workflow` | `best_row` | `select_best_row` |
-| `workflow` | `_tag` | `combination_tag` |
-| `overlap` | `compare` | `score_and_rank_maps` |
-| `overlap` | `discover_maps` / `parse_tag` / `load_sweep_table` | `find_flood_maps` / `parse_combination_tag` / `load_sweep_rows_by_tag` |
-| `overlap` | `rank` / `weight_ranges` | `rank_rows` / `winning_weight_ranges` |
-| `overlap` | `Observations.describe` / `.write` | `Observations.log_summary` / `.write_geotiff` |
-| `sensitivity` | `Sweep` (`.values`) | `ScoredSweep` (`.unique_values`) |
-| `sensitivity` | `weight_winners` / `score_label` | `best_map_per_weight` / `score_axis_label` |
-| `sensitivity` | `_style` / `_save` / `_write_table` | `apply_plot_style` / `save_figure` / `write_table_csv` |
-| `consensus` | `build` / `draw` | `build_consensus` / `draw_consensus_figure` |
-| `consensus` | `load_rows` / `select_top` / `map_path` | `load_overlap_rows` / `select_top_rows` / `resolve_map_path` |
-| `diagnostics` | `Context` | `DiagnosticsContext` (`.column_prefix`, `.top_rows`, `.read_sweep_window`) |
-| `diagnostics` | `auc` / `firth_logit` | `roc_auc` / `firth_logistic_fit` |
-| `landcover` | `run` | `run_landcover_analysis` |
-| `landcover` | `read_lines` / `distance_to` / `categories` | `read_centerlines` / `distance_to_mask` / `classify_land_cover` |
-| `landcover` | `unreported_stats` / `cross_section` | `flood_by_category` / `cross_section_stats` |
+| Old file | New file |
+|---|---|
+| `workflow.py` | `stage1_map_flooding.py` |
+| `overlap.py` | `stage2_score_maps.py` (scoring moved to `core/observation_scoring.py`) |
+| `sensitivity.py` | `stage3a_sensitivity_figures.py` (plot style moved to `core/plot_style.py`) |
+| `consensus.py` | `stage3b_consensus_map.py` |
+| `diagnostics.py` | `stage3c_diagnostic_figures.py` |
+| `landcover.py` | `stage3d_landcover_figures.py` |
+| `raster.py` | `core/geotiff_io.py` |
+| `grid.py` | `core/analysis_grid.py` |
+| `ndfi.py` | `core/flood_index.py` |
+| `water.py` | `core/permanent_water.py` |
+| `vector.py` | `core/shapefile_io.py` |
+| `evaluate.py` | `core/reference_agreement.py` |
+| `ancillary.py` | `core/terrain_slope.py` and `core/download_cache.py` |
+
+Every public name that moved or was renamed (import path relative to
+`capella_flood`). Methods: `TiffCRS.key` → `geokey_value`,
+`RowReader.read` → `RowBlockReader.read_rows`, `Regions.keep` / `.count` →
+`ConnectedRegions.mask_at_least` / `.count_at_least`,
+`Observations.describe` / `.write` → `.log_summary` / `.write_geotiff`,
+`Sweep.values` → `ScoredSweep.unique_values`, `Context.prefix` / `.best` /
+`.window_of` → `ScoredRun.column_prefix` / `.top_rows` / `.read_sweep_window`,
+`Raster.with_data` → `copy_with_data`.
+
+| Old | New |
+|---|---|
+| `raster.TiffCRS` | `core.geotiff_io.TiffCRS` |
+| `raster.Raster` | `core.geotiff_io.Raster` |
+| `raster.same_crs` | `core.geotiff_io.same_crs` |
+| `raster.crs_epsg` | `core.geotiff_io.epsg_from_crs` |
+| `raster.backend_name` | `core.geotiff_io.select_backend` |
+| `raster.read_raster` | `core.geotiff_io.read_raster` |
+| `raster.read_header` | `core.geotiff_io.read_raster_header` |
+| `raster.RowReader` | `core.geotiff_io.RowBlockReader` |
+| `raster.write_raster` | `core.geotiff_io.write_raster` |
+| `raster.make_epsg_geokeys` | `core.geotiff_io.build_epsg_geokeys` |
+| `raster.parse_description_json` | `core.geotiff_io.parse_description_json` |
+| `raster.get_path` | `core.geotiff_io.get_nested_value` |
+| `raster.find_key` | `core.geotiff_io.find_nested_key` |
+| `raster.read_capella_metadata` | `core.geotiff_io.read_capella_metadata` |
+| `raster.scale_factor` | `core.geotiff_io.get_scale_factor` |
+| `raster.acquisition_summary` | `core.geotiff_io.summarize_acquisition` |
+| `raster.compatibility_warnings` | `core.geotiff_io.check_scan_compatibility` |
+| `raster.infer_input_scale` | `core.geotiff_io.infer_input_scale` |
+| `raster.to_sigma0` | `core.geotiff_io.convert_to_sigma0` |
+| `raster.intensity_to_db` | `core.geotiff_io.intensity_to_db` |
+| `raster.read_window` | `core.geotiff_io.read_window` |
+| `grid.utm_zone_from_epsg` | `core.analysis_grid.utm_zone_from_epsg` |
+| `grid.central_meridian` | `core.analysis_grid.utm_central_meridian` |
+| `grid.utm_forward` | `core.analysis_grid.latlon_to_utm` |
+| `grid.utm_inverse` | `core.analysis_grid.utm_to_latlon` |
+| `grid.is_geographic` | `core.analysis_grid.is_geographic_crs` |
+| `grid.grid_lonlat_bounds` | `core.analysis_grid.grid_lonlat_bounds` |
+| `grid.common_grid` | `core.analysis_grid.compute_common_grid` |
+| `grid.expand_grid` | `core.analysis_grid.padded_grid_at_resolution` |
+| `grid.resample` | `core.analysis_grid.resample` |
+| `grid.resample_streaming` | `core.analysis_grid.resample_streaming` |
+| `grid.warp_geographic` | `core.analysis_grid.warp_lonlat_to_utm` |
+| `grid.warp_to_grid` | `core.analysis_grid.warp_to_grid` |
+| `ndfi.Composite` | `core.flood_index.TemporalComposite` |
+| `ndfi.compute_ndfi` | `core.flood_index.compute_ndfi` |
+| `ndfi.radiometric_offset` | `core.flood_index.estimate_radiometric_offset` |
+| `ndfi.positive_db_fraction` | `core.flood_index.positive_db_fraction` |
+| `ndfi.circular_kernel` | `core.flood_index.make_circular_kernel` |
+| `ndfi.focal_mean` | `core.flood_index.focal_mean` |
+| `ndfi.minmax_normalize` | `core.flood_index.minmax_normalize` |
+| `ndfi.scene_stats` | `core.flood_index.scene_mean_std` |
+| `ndfi.threshold_value` | `core.flood_index.compute_threshold` |
+| `ndfi.apply_threshold` | `core.flood_index.apply_threshold` |
+| `ndfi.slope_degrees` | `core.flood_index.slope_from_dem` |
+| `ndfi.slope_ok_mask` | `core.flood_index.gentle_slope_mask` |
+| `ndfi.min_pixels_for_area` | `core.flood_index.min_pixels_for_area` |
+| `ndfi.Regions` | `core.flood_index.ConnectedRegions` |
+| `ndfi.remove_small_regions` | `core.flood_index.remove_small_regions` |
+| `ndfi.flood_map` | `core.flood_index.encode_flood_map` |
+| `ndfi.flood_candidates` | `core.flood_index.flood_candidates` |
+| `water.nhd_query_url` | `core.permanent_water.build_nhd_query_url` |
+| `water.nhd_polygons` | `core.permanent_water.fetch_nhd_polygons` |
+| `water.vector_water` | `core.permanent_water.water_from_vectors` |
+| `water.sample_rasters` | `core.permanent_water.sample_rasters_on_grid` |
+| `water.file_water` | `core.permanent_water.water_from_rasters` |
+| `water.base_mask` | `core.permanent_water.combined_water_mask` |
+| `water.buffered` | `core.permanent_water.buffer_water_mask` |
+| `water.water_masks` | `core.permanent_water.build_water_masks` |
+| `vector.Layer` | `core.shapefile_io.Layer` |
+| `vector.find_shapefile` | `core.shapefile_io.find_shapefile` |
+| `vector.read_shapefile` | `core.shapefile_io.read_shapefile` |
+| `vector.read_prj` | `core.shapefile_io.crs_from_prj` |
+| `vector.crs_from_epsg` | `core.shapefile_io.crs_from_epsg` |
+| `vector.to_grid_crs` | `core.shapefile_io.transform_to_grid_crs` |
+| `vector.fill_polygon` | `core.shapefile_io.fill_polygon` |
+| `vector.burn_polygons` | `core.shapefile_io.burn_polygons` |
+| `vector.burn_lines` | `core.shapefile_io.burn_lines` |
+| `vector.rasterize` | `core.shapefile_io.rasterize_layer` |
+| `vector.grid_epsg` | `core.shapefile_io.epsg_of_grid` |
+| `evaluate.mndwi` | `core.reference_agreement.compute_mndwi` |
+| `evaluate.reference_from_mndwi` | `core.reference_agreement.reference_from_mndwi` |
+| `evaluate.agreement_metrics` | `core.reference_agreement.agreement_metrics` |
+| `ancillary.tiles_for_bbox` | `core.terrain_slope.tiles_for_bbox` |
+| `ancillary.tile_name` | `core.terrain_slope.tile_name` |
+| `ancillary.tile_urls` | `core.terrain_slope.tile_urls` |
+| `ancillary.cache_path` | `core.download_cache.cache_path` |
+| `ancillary.fetch` | `core.download_cache.download_cached` |
+| `ancillary.mosaic_on_grid` | `core.terrain_slope.mosaic_on_grid` |
+| `ancillary.slope` | `core.terrain_slope.slope_on_grid` |
+| `workflow.configure_console_logging` | `core.run_logging.configure_console_logging` |
+| `workflow.load_config` | `stage1_map_flooding.load_config` |
+| `workflow.parse_values` | `core.sweep_parameters.expand_sweep_spec` |
+| `workflow.sweep_values` | `stage1_map_flooding.expand_sweep` |
+| `workflow.open_sar` | `stage1_map_flooding.inspect_sar_scan` |
+| `workflow.load_sar` | `stage1_map_flooding.load_calibrated_scan` |
+| `workflow.run_sweep` | `stage1_map_flooding.run_sweep` |
+| `workflow.best_row` | `stage1_map_flooding.select_best_row` |
+| `workflow.run_workflow` | `stage1_map_flooding.run_workflow` |
+| `workflow.main` | `stage1_map_flooding.main` |
+| `overlap.discover_maps` | `stage2_score_maps.find_flood_maps` |
+| `overlap.parse_tag` | `core.sweep_parameters.parse_combination_tag` |
+| `overlap.load_sweep_table` | `stage2_score_maps.load_sweep_rows_by_tag` |
+| `overlap.Observations` | `core.observation_scoring.Observations` |
+| `overlap.puddle_stats` | `core.observation_scoring.puddle_stats` |
+| `overlap.score_map` | `core.observation_scoring.score_map` |
+| `overlap.rank` | `core.observation_scoring.rank_rows` |
+| `overlap.pareto_front` | `core.observation_scoring.pareto_front` |
+| `overlap.weight_ranges` | `core.observation_scoring.winning_weight_ranges` |
+| `overlap.compare` | `stage2_score_maps.score_and_rank_maps` |
+| `overlap.main` | `stage1_map_flooding.main` |
+| `sensitivity.Sweep` | `stage3a_sensitivity_figures.ScoredSweep` |
+| `sensitivity.score_label` | `stage3a_sensitivity_figures.score_axis_label` |
+| `sensitivity.sensitivity_indices` | `core.statistics.sensitivity_indices` |
+| `sensitivity.weight_winners` | `stage3a_sensitivity_figures.best_map_per_weight` |
+| `sensitivity.fig_response_surfaces` | `stage3a_sensitivity_figures.fig_response_surfaces` |
+| `sensitivity.fig_profiles` | `stage3a_sensitivity_figures.fig_profiles` |
+| `sensitivity.fig_variance_decomposition` | `stage3a_sensitivity_figures.fig_variance_decomposition` |
+| `sensitivity.fig_tradeoff` | `stage3a_sensitivity_figures.fig_tradeoff` |
+| `sensitivity.fig_weight_sensitivity` | `stage3a_sensitivity_figures.fig_weight_sensitivity` |
+| `sensitivity.fig_layer_agreement` | `stage3a_sensitivity_figures.fig_layer_agreement` |
+| `sensitivity.make_figures` | `stage3a_sensitivity_figures.make_figures` |
+| `sensitivity.main` | `stage1_map_flooding.main` |
+| `consensus.load_rows` | `core.scored_maps.load_overlap_rows` |
+| `consensus.select_top` | `core.scored_maps.select_top_rows` |
+| `consensus.build` | `stage3b_consensus_map.build_consensus` |
+| `consensus.draw_outlines` | `core.plot_style.draw_observation_outlines` |
+| `consensus.map_path` | `core.scored_maps.resolve_map_path` |
+| `consensus.draw` | `stage3b_consensus_map.draw_consensus_figure` |
+| `consensus.main` | `stage1_map_flooding.main` |
+| `diagnostics.Context` | `core.scored_maps.ScoredRun` |
+| `diagnostics.auc` | `core.statistics.roc_auc` |
+| `diagnostics.fig_separability` | `stage3c_diagnostic_figures.fig_separability` |
+| `diagnostics.firth_logit` | `core.statistics.firth_logistic_fit` |
+| `diagnostics.fig_detection_vs_size` | `stage3c_diagnostic_figures.fig_detection_vs_size` |
+| `diagnostics.bootstrap_ranking` | `stage3c_diagnostic_figures.bootstrap_ranking` |
+| `diagnostics.fig_ranking_stability` | `stage3c_diagnostic_figures.fig_ranking_stability` |
+| `diagnostics.fig_weight_examples` | `stage3c_diagnostic_figures.fig_weight_examples` |
+| `diagnostics.make_figures` | `stage3a_sensitivity_figures.make_figures` |
+| `diagnostics.main` | `stage1_map_flooding.main` |
+| `landcover.read_lines` | `stage3d_landcover_figures.read_centerlines` |
+| `landcover.distance_to` | `stage3d_landcover_figures.distance_to_mask` |
+| `landcover.categories` | `stage3d_landcover_figures.classify_land_cover` |
+| `landcover.unreported_stats` | `stage3d_landcover_figures.flood_by_category` |
+| `landcover.fig_unreported` | `stage3d_landcover_figures.fig_unreported` |
+| `landcover.cross_section` | `stage3d_landcover_figures.cross_section_stats` |
+| `landcover.fig_cross_section` | `stage3d_landcover_figures.fig_cross_section` |
+| `landcover.run` | `stage3d_landcover_figures.run_landcover_analysis` |
+| `landcover.main` | `stage1_map_flooding.main` |
 
 </details>
 
@@ -748,7 +910,7 @@ Deliberate differences, all optional:
 | Minimum area in pixels (25) | Minimum area in m² | Keeps its ground meaning on fine grids |
 | Validation with MNDWI (Sentinel-2/Landsat) | Any binary reference raster, or presence-only field shapefiles | Optical images are often clouded during floods |
 
-Design choices of this package that are not taken from a paper are labelled as
+Design choices of this package that are not taken from a paper are labeled as
 such in the docstrings: the histogram-mode offset, the choice of NHD feature
 types, the shoreline buffer and the presence-only scoring.
 
@@ -762,7 +924,7 @@ types, the shoreline buffer and the presence-only scoring.
 * **Geometry.** With one post-flood scan, differences in incidence angle or
   look side show up as change. `summary.json` warns when they differ by more
   than `max_incidence_difference_deg`.
-* **Ground units.** The focal radius and minimum area are in metres and m², so
+* **Ground units.** The focal radius and minimum area are in meters and m², so
   the paper's 50 m and 2500 m² keep their meaning on 1–2 m grids. On fine grids,
   smaller values are usually needed to keep narrow features such as flooded
   roads.

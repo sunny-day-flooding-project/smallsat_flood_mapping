@@ -1,18 +1,14 @@
-"""Sensitivity figures for a scored parameter sweep (stage 3, figs 1-6).
+"""Stage 3a: figures 1-6, how the score depends on the parameters.
 
 Where this fits
 ---------------
-Run after :mod:`capella_flood.overlap`. It reads ``overlap_all.csv`` (one
-row per flood map: sweep parameters plus hit, false-alarm and agreement
-scores per observation layer) and writes publication-ready figures (PDF +
-PNG) with the data behind each one as CSV::
+Run after stage 2 (``stage2_score_maps``). It reads ``overlap_all.csv``
+(one row per flood map: sweep parameters plus hit, false-alarm and
+agreement scores per observation layer) and writes publication-ready
+figures (PDF + PNG) with the data behind each one as CSV::
 
-    python -m capella_flood.sensitivity results/event1/overlap
-
-It also holds the shared plot style (colours, :func:`apply_plot_style`,
-:func:`save_figure`, :func:`write_table_csv`) that the other figure
-modules (:mod:`~capella_flood.consensus`,
-:mod:`~capella_flood.diagnostics`, :mod:`~capella_flood.landcover`) use.
+    python -m capella_flood.stage3a_sensitivity_figures \
+        results/event1/overlap
 
 Figures
 -------
@@ -31,7 +27,7 @@ Figures
    first-order index is the share explained by the parameter alone, the
    total index adds all its interactions.
 4. ``fig4_tradeoff``: hit rate against false-alarm rate for every map,
-   coloured by *k*, with the Pareto front and the maps selected by
+   colored by *k*, with the Pareto front and the maps selected by
    false-alarm weights W = 1, 2, 3 (``score = hit - W x false alarm``;
    iso-score lines have slope W).
 5. ``fig5_weight_sensitivity``: the winning map's hit and false-alarm
@@ -47,7 +43,7 @@ The score is ``hit_pct - W * false_alarm_pct`` (``--weight``, default 1 =
 TSS), or any other metric of the overlap tables (``--metric``).
 "Combined" is the union of all layers (``all_`` columns) or the mean of
 the per-layer scores (``--combine mean``), as in
-:mod:`capella_flood.overlap`.
+:mod:`capella_flood.stage2_score_maps`.
 
 References
 ----------
@@ -75,43 +71,16 @@ import logging
 # Filesystem paths.
 from pathlib import Path
 
-# Array maths.
+# Array math.
 import numpy as np
 
-# Pareto front, metric names; sweep keys and logging.
-from . import overlap, workflow
+# Building blocks used here (see capella_flood/core).
+from .core import (observation_scoring, plot_style, run_logging, statistics,
+                   sweep_parameters)
+
 
 # Explicit logger name: __name__ is "__main__" under "python -m".
-LOG = logging.getLogger("capella_flood.sensitivity")
-
-# Parameters shown in every figure (they must be swept).
-PRIMARY = ("focal_radius_m", "k", "min_area_m2")
-# Axis labels of the parameters.
-LABELS = {"focal_radius_m": "Focal radius r (m)",
-          "k": "Threshold coefficient k",
-          "min_area_m2": "Minimum area (m²)",
-          "max_slope_deg": "Maximum slope (°)",
-          "water_buffer_m": "Water buffer (m)"}
-# Short parameter names for tick labels and legends.
-SHORT = {"focal_radius_m": "r", "k": "k", "min_area_m2": "Min. area",
-         "max_slope_deg": "Max. slope", "water_buffer_m": "Water buffer"}
-
-# Colours (reference data-viz palette, light mode). Layers are categorical
-# slots 1-3, which the palette validates for all pairs (CVD dE >= 9.2,
-# normal-vision dE >= 24); magnitudes use the single-hue blue ramp; text
-# and chrome use the neutral inks.
-# Layer colours: blue, orange, aqua.
-LAYER_COLORS = ("#2a78d6", "#eb6834", "#1baf7a")
-# Sequential blue ramp, steps 100-700 (light = low, dark = high).
-BLUE_RAMP = ("#cde2fb", "#b7d3f6", "#9ec5f4", "#86b6ef", "#6da7ec",
-             "#5598e7", "#3987e5", "#2a78d6", "#256abf", "#1c5cab",
-             "#184f95", "#104281", "#0d366b")
-# Primary, secondary and muted text.
-INK, INK2, MUTED = "#0b0b0b", "#52514e", "#898781"
-# Hairlines, baselines and the print surface.
-GRID, AXIS, SURFACE = "#e1e0d9", "#c3c2b7", "#ffffff"
-# Cells without data.
-EMPTY = "#f0efec"
+LOG = logging.getLogger("capella_flood.stage3a_sensitivity_figures")
 
 
 # --------------------------------------------------------------------------
@@ -123,7 +92,7 @@ class ScoredSweep:
     Parameters
     ----------
     overlap_dir : str or pathlib.Path
-        Output folder of :mod:`capella_flood.overlap`, or its
+        Output folder of :mod:`capella_flood.stage2_score_maps`, or its
         ``overlap_all.csv``.
     combine : {"union", "mean"}, default "union"
         How the "Combined" layer is formed.
@@ -174,10 +143,13 @@ class ScoredSweep:
         if "threshold" in rows[0]:
             stale = [r for r in rows if not r["threshold"]]
             if stale and len(stale) < len(rows):
-                LOG.warning("dropping %d of %d rows without a sweep "
-                            "threshold (maps of an earlier run; rerun "
-                            "capella_flood.overlap to refresh the table)",
-                            len(stale), len(rows))
+                LOG.warning(
+                    "dropping %d of %d rows without a sweep "
+                    "threshold (maps of an earlier run; rerun "
+                    "capella_flood.stage2_score_maps to refresh the table)",
+                    len(stale),
+                    len(rows),
+                )
                 rows = [r for r in rows if r["threshold"]]
         self.n = len(rows)
         # Each column as a float array, or a string array for text.
@@ -211,10 +183,10 @@ class ScoredSweep:
             ("Combined" + (" (mean)" if combine == "mean" else ""),
              "all" if combine == "union" else "mean"))
         # Swept parameters: present and with more than one value.
-        self.params = [p for p in workflow.SWEEP_KEYS
+        self.params = [p for p in sweep_parameters.SWEEP_KEYS
                        if p in self.cols
                        and len(np.unique(self.cols[p])) > 1]
-        missing = [p for p in PRIMARY if p not in self.params]
+        missing = [p for p in sweep_parameters.PRIMARY if p not in self.params]
         if missing:
             raise ValueError(f"the sweep does not vary {missing}; these "
                              "figures need r, k and min_area_m2 swept")
@@ -289,76 +261,11 @@ def score_axis_label(metric, weight):
     return f"Score: hit − {weight:g} × false alarm (%)"
 
 
-# --------------------------------------------------------------------------
-# Analysis
-# --------------------------------------------------------------------------
-def sensitivity_indices(y, factors):
-    """Compute first-order and total sensitivity indices on a grid.
-
-    Parameters
-    ----------
-    y : numpy.ndarray
-        Response per grid point.
-    factors : dict
-        Parameter name -> value per grid point.
-
-    Returns
-    -------
-    dict
-        ``{name: (first_order, total)}``. First order:
-        ``Var(E[y | x_i]) / Var(y)``; total: ``E[Var(y | x_~i)] / Var(y)``
-        (the share of variance that disappears when every *other*
-        parameter is fixed). Exact on a full-factorial grid with equal
-        weights.
-
-    References
-    ----------
-    .. [1] Sobol', I. M. (2001). Math. Comput. Simul. 55, 271-280
-    .. [2] Saltelli, A. et al. (2008). Global Sensitivity Analysis: The
-           Primer. Wiley (ch. 4)
-    """
-    # Finite responses only.
-    y = np.asarray(y, float)
-    ok = np.isfinite(y)
-    y = y[ok]
-    total_var = y.var()
-    out = {}
-    for name in factors:
-        x = np.asarray(factors[name])[ok]
-        # A constant response has nothing to explain.
-        if total_var == 0:
-            out[name] = (0.0, 0.0)
-            continue
-        # E[y | x_i]: mean response for each value of the parameter.
-        _, inv, counts = np.unique(x, return_inverse=True,
-                                   return_counts=True)
-        means = np.bincount(inv, weights=y) / counts
-        # Variance of those means, as a share of the total variance.
-        first = float(np.sum(counts * (means - y.mean()) ** 2)
-                      / y.size / total_var)
-        # Groups in which every *other* parameter is fixed.
-        others = [np.asarray(factors[o])[ok] for o in factors if o != name]
-        if others:
-            key = np.unique(np.column_stack(others), axis=0,
-                            return_inverse=True)[1].ravel()
-            n_g = np.bincount(key)
-            m_g = np.bincount(key, weights=y) / n_g
-            # Sum of squares within each group = variance left when the
-            # other parameters are fixed.
-            within = np.bincount(key, weights=(y - m_g[key]) ** 2)
-            total = float(within.sum() / y.size / total_var)
-        else:
-            # A single parameter explains alone what it explains in total.
-            total = first
-        out[name] = (first, total)
-    return out
-
-
 def best_map_per_weight(sweep, prefix, weights):
     """Find the best map for each false-alarm weight W.
 
     Ties go to the lower false-alarm rate, then to the file name (as in
-    :func:`capella_flood.overlap.rank_rows`).
+    :func:`capella_flood.stage2_score_maps.rank_rows`).
 
     Parameters
     ----------
@@ -394,106 +301,6 @@ def best_map_per_weight(sweep, prefix, weights):
     return out
 
 
-# --------------------------------------------------------------------------
-# Plot helpers (shared with consensus, diagnostics and landcover)
-# --------------------------------------------------------------------------
-def apply_plot_style():
-    """Set matplotlib defaults for print figures.
-
-    Small sans-serif text, hairline axes, a recessive grid and embedded
-    TrueType fonts in PDFs.
-    """
-    import matplotlib as mpl
-    mpl.rcParams.update({
-        # Text sizes.
-        "font.family": "sans-serif", "font.size": 7,
-        "axes.titlesize": 7.5, "axes.labelsize": 7,
-        "xtick.labelsize": 6.5, "ytick.labelsize": 6.5,
-        "legend.fontsize": 6.5,
-        # Axes and tick colours.
-        "axes.edgecolor": AXIS, "axes.linewidth": 0.6,
-        "axes.labelcolor": INK2, "axes.titlecolor": INK,
-        "xtick.color": MUTED, "ytick.color": MUTED,
-        "xtick.labelcolor": INK2, "ytick.labelcolor": INK2,
-        "xtick.major.width": 0.6, "ytick.major.width": 0.6,
-        "xtick.major.size": 2.5, "ytick.major.size": 2.5,
-        # Grid behind the data; no top / right spines.
-        "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.5,
-        "grid.linestyle": "-", "axes.spines.top": False,
-        "axes.spines.right": False, "axes.axisbelow": True,
-        # White surfaces, frameless legends.
-        "figure.facecolor": SURFACE, "axes.facecolor": SURFACE,
-        "savefig.facecolor": SURFACE, "legend.frameon": False,
-        "text.color": INK,
-        # Editable (TrueType) text in PDF / PS.
-        "pdf.fonttype": 42, "ps.fonttype": 42,
-    })
-
-
-def blue_colormap():
-    """Return the sequential blue colormap (light = low, dark = high).
-
-    Returns
-    -------
-    matplotlib.colors.LinearSegmentedColormap
-        Colormap with :data:`EMPTY` for invalid values.
-    """
-    from matplotlib.colors import LinearSegmentedColormap
-    cmap = LinearSegmentedColormap.from_list("blue_ramp", BLUE_RAMP)
-    return cmap.with_extremes(bad=EMPTY)
-
-
-def save_figure(fig, out_dir, name, formats):
-    """Write a figure in every requested format and close it.
-
-    Parameters
-    ----------
-    fig : matplotlib.figure.Figure
-        Figure to save.
-    out_dir : str or pathlib.Path
-        Destination folder.
-    name : str
-        File stem.
-    formats : sequence of str
-        Extensions, e.g. ``("pdf", "png")``.
-
-    Returns
-    -------
-    list of str
-        Written paths.
-    """
-    paths = []
-    for fmt in formats:
-        path = Path(out_dir) / f"{name}.{fmt}"
-        fig.savefig(path, dpi=300, bbox_inches="tight")
-        paths.append(str(path))
-    # Free the figure's memory.
-    import matplotlib.pyplot as plt
-    plt.close(fig)
-    return paths
-
-
-def write_table_csv(path, rows):
-    """Write dict rows to CSV (the data behind a figure).
-
-    Parameters
-    ----------
-    path : str or pathlib.Path
-        Output file.
-    rows : list of dict
-        Rows; columns are the union of their keys, in first-seen order.
-        Nothing is written for an empty list.
-    """
-    if not rows:
-        return
-    # Union of the columns, in first-seen order.
-    fields = list(dict.fromkeys(k for r in rows for k in r))
-    with open(path, "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=fields, restval="")
-        w.writeheader()
-        w.writerows(rows)
-
-
 def _format_value(v):
     """Format a parameter value for ticks and titles.
 
@@ -511,7 +318,7 @@ def _format_value(v):
 
 
 def _add_layer_legend(fig, sweep, y=1.0):
-    """Add one legend row for the layer colours above the panels.
+    """Add one legend row for the layer colors above the panels.
 
     Parameters
     ----------
@@ -524,7 +331,7 @@ def _add_layer_legend(fig, sweep, y=1.0):
     """
     from matplotlib.lines import Line2D
     handles = [Line2D([], [], color=c, lw=1.6)
-               for c in LAYER_COLORS[:len(sweep.layers)]]
+               for c in plot_style.LAYER_COLORS[:len(sweep.layers)]]
     fig.legend(handles, [lab for lab, _ in sweep.layers],
                loc="lower center", ncol=len(handles),
                bbox_to_anchor=(0.5, y), handlelength=1.8,
@@ -554,7 +361,7 @@ def fig_response_surfaces(sweep, metric, weight):
         Data behind it (best score per cell).
     """
     import matplotlib.pyplot as plt
-    rs, ks, areas = (sweep.unique_values(p) for p in PRIMARY)
+    rs, ks, areas = (sweep.unique_values(p) for p in sweep_parameters.PRIMARY)
     n_rows, n_cols = len(sweep.layers), len(areas)
     fig, axes = plt.subplots(
         n_rows, n_cols, figsize=(7.2, 0.4 + 1.45 * n_rows), sharex=True,
@@ -579,11 +386,11 @@ def fig_response_surfaces(sweep, metric, weight):
                     table.append(dict(layer=label, min_area_m2=areas[a],
                                       k=ks[k], focal_radius_m=rs[r],
                                       score=z[a, k, r]))
-    # Shared colour range; scores below 0 (worse than chance) share the
+    # Shared color range; scores below 0 (worse than chance) share the
     # lightest step.
     vmax = np.nanmax([np.nanmax(g) for g in grids])
     vmin = max(0.0, np.nanmin([np.nanmin(g) for g in grids]))
-    cmap = blue_colormap()
+    cmap = plot_style.blue_colormap()
     for li, ((label, _), z) in enumerate(zip(sweep.layers, grids)):
         # Best cell of this layer.
         best = np.unravel_index(np.nanargmax(z), z.shape)
@@ -600,20 +407,22 @@ def fig_response_surfaces(sweep, metric, weight):
             if a == best[0]:
                 # Ring the best cell (white halo, then black ring).
                 ax.plot(best[2], best[1], marker="o", ms=5.5, mfc="none",
-                        mec=SURFACE, mew=2.2)
+                        mec=plot_style.SURFACE, mew=2.2)
                 ax.plot(best[2], best[1], marker="o", ms=5.5, mfc="none",
-                        mec=INK, mew=1.0)
+                        mec=plot_style.INK, mew=1.0)
                 # Keep the value label inside the panel.
                 right = best[2] > 0.6 * (len(rs) - 1)
                 ax.annotate(f"{z[best]:.0f}", (best[2], best[1]),
                             xytext=(-5 if right else 5, 5),
                             textcoords="offset points", fontsize=6.5,
-                            color=INK, fontweight="bold",
+                            color=plot_style.INK, fontweight="bold",
                             ha="right" if right else "left")
             if li == 0:
-                ax.set_title(f"{_format_value(areas[a])} m²", color=INK2)
+                ax.set_title(
+                    f"{_format_value(areas[a])} m²", color=plot_style.INK2
+                )
             if a == 0:
-                ax.set_ylabel(f"{label}\n\nk", color=INK2)
+                ax.set_ylabel(f"{label}\n\nk", color=plot_style.INK2)
             if li == n_rows - 1:
                 ax.set_xlabel("r (m)")
     # Ticks at even whole radii and whole k (fallback: every 3rd / 4th).
@@ -624,12 +433,14 @@ def fig_response_surfaces(sweep, metric, weight):
                or list(range(len(ks)))[::4])
     axes[0, 0].set_xticks(r_ticks, [_format_value(rs[i]) for i in r_ticks])
     axes[0, 0].set_yticks(k_ticks, [_format_value(ks[i]) for i in k_ticks])
-    fig.suptitle("Minimum flood area", y=0.965, color=INK2, fontsize=7)
-    # An arrow on the colour bar when values below vmin were clipped.
+    fig.suptitle(
+        "Minimum flood area", y=0.965, color=plot_style.INK2, fontsize=7
+    )
+    # An arrow on the color bar when values below vmin were clipped.
     clipped = vmin > np.nanmin([np.nanmin(g) for g in grids])
     cb = fig.colorbar(im, ax=axes, shrink=0.75, pad=0.015, aspect=30,
                       extend="min" if clipped else "neither")
-    cb.set_label(score_axis_label(metric, weight), color=INK2)
+    cb.set_label(score_axis_label(metric, weight), color=plot_style.INK2)
     cb.outline.set_visible(False)
     cb.ax.tick_params(length=0)
     return fig, table
@@ -665,7 +476,7 @@ def fig_profiles(sweep, metric, weight):
         3, 3, figsize=(7.2, 5.4), sharex="col", squeeze=False,
         gridspec_kw=dict(wspace=0.28, hspace=0.12, top=0.88))
     table = []
-    for ci, param in enumerate(PRIMARY):
+    for ci, param in enumerate(sweep_parameters.PRIMARY):
         x, vals = sweep.cols[param], sweep.unique_values(param)
         for li, (label, prefix) in enumerate(sweep.layers):
             y = sweep.score(prefix, metric, weight)
@@ -681,14 +492,27 @@ def fig_profiles(sweep, metric, weight):
                           sweep.cols[f"{prefix}_false_alarm_pct"]}
             for ri, (what, _) in enumerate(rows_spec):
                 ys = [series[what][i] if i >= 0 else np.nan for i in best]
-                axes[ri, ci].plot(vals, ys, color=LAYER_COLORS[li], lw=1.4,
-                                  marker="o", ms=2.6,
-                                  solid_capstyle="round",
-                                  solid_joinstyle="round")
+                axes[ri, ci].plot(
+                    vals,
+                    ys,
+                    color=plot_style.LAYER_COLORS[li],
+                    lw=1.4,
+                    marker="o",
+                    ms=2.6,
+                    solid_capstyle="round",
+                    solid_joinstyle="round",
+                )
             # Ring the overall best map.
             gbest = int(np.nanargmax(np.where(np.isfinite(y), y, -np.inf)))
-            axes[0, ci].plot(x[gbest], y[gbest], marker="o", ms=6,
-                             mfc="none", mec=LAYER_COLORS[li], mew=1.0)
+            axes[0, ci].plot(
+                x[gbest],
+                y[gbest],
+                marker="o",
+                ms=6,
+                mfc="none",
+                mec=plot_style.LAYER_COLORS[li],
+                mew=1.0,
+            )
             names = sweep.cols.get("map_file", np.array(["?"] * sweep.n))
             for v, i in zip(vals, best):
                 found = i >= 0
@@ -711,15 +535,15 @@ def fig_profiles(sweep, metric, weight):
             if what != "score":
                 ax.set_ylim(-2, 102)
             elif metric == "TSS":
-                ax.axhline(0, color=AXIS, lw=0.6, zorder=1)
+                ax.axhline(0, color=plot_style.AXIS, lw=0.6, zorder=1)
             if ci == 0:
                 ax.set_ylabel(ylabel)
             if ri == 2:
-                ax.set_xlabel(LABELS[param])
+                ax.set_xlabel(sweep_parameters.LABELS[param])
     _add_layer_legend(fig, sweep, y=0.925)
     fig.text(0.5, 0.965, "Each point: the best map with that parameter "
              "value fixed (all other parameters re-tuned); ring: overall "
-             "best", ha="center", color=MUTED, fontsize=6.5)
+             "best", ha="center", color=plot_style.MUTED, fontsize=6.5)
     return fig, table
 
 
@@ -742,15 +566,18 @@ def fig_variance_decomposition(sweep, metric, weight):
     table : list of dict
         Data behind it.
     idx : dict
-        Layer label -> :func:`sensitivity_indices` result.
+        Layer label -> :func:`statistics.sensitivity_indices` result.
     """
     import matplotlib.pyplot as plt
     params = list(sweep.params)
     factors = {p: sweep.cols[p] for p in params}
     # Indices per layer.
-    idx = {label: sensitivity_indices(sweep.score(prefix, metric, weight),
-                                      factors)
-           for label, prefix in sweep.layers}
+    idx = {
+        label: statistics.sensitivity_indices(
+            sweep.score(prefix, metric, weight), factors
+        )
+        for label, prefix in sweep.layers
+    }
     height = 0.9 + 0.42 * len(params) * len(sweep.layers) / 1.6
     fig, axes = plt.subplots(1, 2, figsize=(7.2, height), sharey=True,
                              gridspec_kw=dict(wspace=0.08))
@@ -766,20 +593,27 @@ def fig_variance_decomposition(sweep, metric, weight):
         for li, (label, _) in enumerate(sweep.layers):
             vals = [idx[label][p][which] for p in params]
             yb = ypos + (n_l - 1) / 2 * bar_h - li * bar_h
-            ax.barh(yb, vals, height=bar_h * 0.86, color=LAYER_COLORS[li],
-                    edgecolor=SURFACE, linewidth=0.6, label=label)
+            ax.barh(
+                yb,
+                vals,
+                height=bar_h * 0.86,
+                color=plot_style.LAYER_COLORS[li],
+                edgecolor=plot_style.SURFACE,
+                linewidth=0.6,
+                label=label,
+            )
             # Value at the bar end (thin bars are otherwise unreadable).
             for yy, v in zip(yb, vals):
                 ax.text(v + 0.012, yy,
                         f"{100 * v:.0f}%" if v >= 0.005 else "<1%",
-                        va="center", fontsize=6, color=INK2)
+                        va="center", fontsize=6, color=plot_style.INK2)
         ax.set_xlim(0, 1.08)
         ax.set_xticks([0, 0.25, 0.5, 0.75, 1.0],
                       ["0", "25%", "50%", "75%", "100%"])
-        ax.set_title(title, color=INK2, loc="left")
+        ax.set_title(title, color=plot_style.INK2, loc="left")
         ax.grid(axis="y", visible=False)
         ax.set_xlabel("Share of score variance")
-    axes[0].set_yticks(ypos, [SHORT[p] for p in params])
+    axes[0].set_yticks(ypos, [sweep_parameters.SHORT[p] for p in params])
     axes[0].tick_params(axis="y", length=0)
     for label, _ in sweep.layers:
         # Share left to interactions = 1 - sum of first-order indices.
@@ -792,16 +626,25 @@ def fig_variance_decomposition(sweep, metric, weight):
     _add_layer_legend(fig, sweep, y=0.98)
     # State the swept ranges: the indices are relative to them.
     ranges = "; ".join(
-        f"{SHORT[p]} {_format_value(sweep.unique_values(p).min())}–"
-        f"{_format_value(sweep.unique_values(p).max())}" for p in params)
-    fig.text(0.02, -0.06, "Exact variance decomposition over the "
-             f"full-factorial sweep ({sweep.n} maps; {ranges}). Indices "
-             "are relative to these ranges.", color=MUTED, fontsize=6)
+        f"{sweep_parameters.SHORT[p]} "
+        f"{_format_value(sweep.unique_values(p).min())}–"
+        f"{_format_value(sweep.unique_values(p).max())}"
+        for p in params
+    )
+    fig.text(
+        0.02,
+        -0.06,
+        "Exact variance decomposition over the "
+        f"full-factorial sweep ({sweep.n} maps; {ranges}). Indices "
+        "are relative to these ranges.",
+        color=plot_style.MUTED,
+        fontsize=6,
+    )
     return fig, table, idx
 
 
 def fig_tradeoff(sweep, metric, weight, marked=(1.0, 2.0, 3.0)):
-    """Plot hit rate vs false-alarm rate for every map, coloured by k.
+    """Plot hit rate vs false-alarm rate for every map, colored by k.
 
     The Pareto front and the best maps for the ``marked`` false-alarm
     weights are highlighted.
@@ -831,9 +674,9 @@ def fig_tradeoff(sweep, metric, weight, marked=(1.0, 2.0, 3.0)):
                              squeeze=False, gridspec_kw=dict(wspace=0.14))
     k_values = sweep.unique_values("k")
     norm = Normalize(k_values.min(), k_values.max())
-    cmap = blue_colormap()
+    cmap = plot_style.blue_colormap()
     table = []
-    # One row per map for overlap.pareto_front (filled per layer).
+    # One row per map for observation_scoring.pareto_front (filled per layer).
     map_names = sweep.cols.get("map_file", np.arange(sweep.n))
     rows = [dict(map=str(map_names[i]), _i=i) for i in range(sweep.n)]
     for li, (label, prefix) in enumerate(sweep.layers):
@@ -846,15 +689,21 @@ def fig_tradeoff(sweep, metric, weight, marked=(1.0, 2.0, 3.0)):
                         cmap=cmap, norm=norm, s=4, lw=0, alpha=0.85,
                         rasterized=True)
         # The no-skill diagonal.
-        ax.plot([0, 100], [0, 100], color=AXIS, lw=0.7, zorder=1)
+        ax.plot([0, 100], [0, 100], color=plot_style.AXIS, lw=0.7, zorder=1)
         ax.text(93, 87, "TSS = 0", rotation=45, ha="right", va="top",
-                color=MUTED, fontsize=6, rotation_mode="anchor")
+                color=plot_style.MUTED, fontsize=6, rotation_mode="anchor")
         # Pareto front of this layer.
         for r in rows:
             r["hit"], r["fa"] = hit[r["_i"]], fa[r["_i"]]
-        front = overlap.pareto_front(rows, "hit", "fa")
-        ax.plot([r["fa"] for r in front], [r["hit"] for r in front],
-                color=INK, lw=0.9, zorder=3, solid_joinstyle="round")
+        front = observation_scoring.pareto_front(rows, "hit", "fa")
+        ax.plot(
+            [r["fa"] for r in front],
+            [r["hit"] for r in front],
+            color=plot_style.INK,
+            lw=0.9,
+            zorder=3,
+            solid_joinstyle="round",
+        )
         # Map index -> weights selecting it.
         wins = {}
         for w in marked:
@@ -874,39 +723,66 @@ def fig_tradeoff(sweep, metric, weight, marked=(1.0, 2.0, 3.0)):
             for w in wins[i]:
                 dx = 12 / np.hypot(1, w)
                 ax.plot([x0 - dx, x0 + dx], [y0 - w * dx, y0 + w * dx],
-                        color=MUTED, lw=0.7, zorder=2)
+                        color=plot_style.MUTED, lw=0.7, zorder=2)
             # Ring (white halo, then black ring).
-            ax.plot(x0, y0, marker="o", ms=6, mfc="none", mec=SURFACE,
-                    mew=2.4, zorder=4)
-            ax.plot(x0, y0, marker="o", ms=6, mfc="none", mec=INK, mew=1.0,
-                    zorder=5)
+            ax.plot(
+                x0,
+                y0,
+                marker="o",
+                ms=6,
+                mfc="none",
+                mec=plot_style.SURFACE,
+                mew=2.4,
+                zorder=4,
+            )
+            ax.plot(
+                x0,
+                y0,
+                marker="o",
+                ms=6,
+                mfc="none",
+                mec=plot_style.INK,
+                mew=1.0,
+                zorder=5,
+            )
             # Below the previous label.
             ty = min(y0 - 3, label_y - 8)
             label_y = ty
-            ax.annotate("W = " + ", ".join(f"{w:g}" for w in wins[i]),
-                        (x0, y0), xytext=(x0 + 9, max(ty, 3)),
-                        textcoords="data", fontsize=6.5, color=INK,
-                        va="center", zorder=6,
-                        arrowprops=dict(arrowstyle="-", color=MUTED, lw=0.5,
-                                        shrinkA=0, shrinkB=4))
+            ax.annotate(
+                "W = " + ", ".join(f"{w:g}" for w in wins[i]),
+                (x0, y0),
+                xytext=(x0 + 9, max(ty, 3)),
+                textcoords="data",
+                fontsize=6.5,
+                color=plot_style.INK,
+                va="center",
+                zorder=6,
+                arrowprops=dict(
+                    arrowstyle="-",
+                    color=plot_style.MUTED,
+                    lw=0.5,
+                    shrinkA=0,
+                    shrinkB=4,
+                ),
+            )
         ax.set_xlim(0, 100)
         ax.set_ylim(0, 102)
         ax.set_xticks([0, 25, 50, 75, 100])
         ax.set_aspect("equal")
-        ax.set_title(label, color=INK)
+        ax.set_title(label, color=plot_style.INK)
         ax.set_xlabel("False-alarm rate (%)")
         if li == 0:
             ax.set_ylabel("Hit rate (%)")
     cb = fig.colorbar(sc, ax=axes, shrink=0.8, pad=0.015, aspect=25)
-    cb.set_label("k (higher = stricter threshold)", color=INK2)
+    cb.set_label("k (higher = stricter threshold)", color=plot_style.INK2)
     cb.outline.set_visible(False)
     cb.ax.tick_params(length=0)
     cb.solids.set_rasterized(True)
     fig.text(0.02, -0.04, "Black line: Pareto front (no map has both a "
              "higher hit rate and a lower false-alarm rate). Rings: best "
              "map for false-alarm weight W (score = hit − W × false "
-             "alarm); grey segments: its iso-score line (slope W).",
-             color=MUTED, fontsize=6)
+             "alarm); gray segments: its iso-score line (slope W).",
+             color=plot_style.MUTED, fontsize=6)
     return fig, table
 
 
@@ -946,12 +822,17 @@ def fig_weight_sensitivity(sweep, weights):
                               map_file=str(win_name)))
         # Step plots: the winner changes abruptly with W.
         for ax, (key, ylabel) in zip(axes.T.ravel(), panel_order):
-            ax.plot(weights, [w[key] for w in wins],
-                    color=LAYER_COLORS[li], lw=1.3, drawstyle="steps-post")
+            ax.plot(
+                weights,
+                [w[key] for w in wins],
+                color=plot_style.LAYER_COLORS[li],
+                lw=1.3,
+                drawstyle="steps-post",
+            )
     for ax, (key, ylabel) in zip(axes.T.ravel(), panel_order):
         ax.set_ylabel(ylabel)
         # Reference line at W = 1 (TSS).
-        ax.axvline(1.0, color=AXIS, lw=0.7, zorder=1)
+        ax.axvline(1.0, color=plot_style.AXIS, lw=0.7, zorder=1)
         if key == "min_area_m2":
             ax.set_yscale("log")
             vals = sweep.unique_values("min_area_m2")
@@ -962,7 +843,7 @@ def fig_weight_sensitivity(sweep, weights):
     axes[0, 0].annotate("W = 1 (TSS)", (1.0, 1.0),
                         xycoords=("data", "axes fraction"), xytext=(3, -2),
                         textcoords="offset points", va="top", fontsize=6,
-                        color=MUTED)
+                        color=plot_style.MUTED)
     for ax in axes[-1]:
         ax.set_xlabel("False-alarm weight W  (score = hit − W × false "
                       "alarm)")
@@ -997,14 +878,14 @@ def fig_layer_agreement(sweep, metric, weight):
     fig, ax = plt.subplots(figsize=(4.2, 3.4), layout="constrained")
     k_values = sweep.unique_values("k")
     norm = Normalize(k_values.min(), k_values.max())
-    sc = ax.scatter(ya, yb, c=sweep.cols["k"], cmap=blue_colormap(),
+    sc = ax.scatter(ya, yb, c=sweep.cols["k"], cmap=plot_style.blue_colormap(),
                     norm=norm, s=4, lw=0, alpha=0.85, rasterized=True)
     # Shared axis range with a small margin, and the 1:1 line.
     lo = np.nanmin([np.nanmin(ya), np.nanmin(yb)])
     hi = np.nanmax([np.nanmax(ya), np.nanmax(yb)])
     pad = 0.04 * (hi - lo)
-    ax.plot([lo, hi], [lo, hi], color=AXIS, lw=0.7, zorder=1)
-    ax.text(hi, hi, "1:1", color=MUTED, fontsize=6, ha="left",
+    ax.plot([lo, hi], [lo, hi], color=plot_style.AXIS, lw=0.7, zorder=1)
+    ax.text(hi, hi, "1:1", color=plot_style.MUTED, fontsize=6, ha="left",
             va="bottom")
     # Map index -> descriptions (one ring per map).
     marks = {}
@@ -1019,9 +900,17 @@ def fig_layer_agreement(sweep, metric, weight):
     key_lines, placed = [], []
     ordered = sorted(marks.items(), key=lambda kv: -yb[kv[0]])
     for n_mark, (i, texts) in enumerate(ordered, start=1):
-        ax.plot(ya[i], yb[i], marker="o", ms=6, mfc="none", mec=SURFACE,
-                mew=2.4, zorder=4)
-        ax.plot(ya[i], yb[i], marker="o", ms=6, mfc="none", mec=INK,
+        ax.plot(
+            ya[i],
+            yb[i],
+            marker="o",
+            ms=6,
+            mfc="none",
+            mec=plot_style.SURFACE,
+            mew=2.4,
+            zorder=4,
+        )
+        ax.plot(ya[i], yb[i], marker="o", ms=6, mfc="none", mec=plot_style.INK,
                 mew=1.0, zorder=5)
         # Put the number on the other side if a mark is close by.
         near = any(abs(ya[i] - x) < 0.04 * (hi - lo)
@@ -1030,31 +919,42 @@ def fig_layer_agreement(sweep, metric, weight):
                     xytext=(-6, 4) if near else (6, 4),
                     textcoords="offset points",
                     ha="right" if near else "left", fontsize=6.5,
-                    fontweight="bold", color=INK, zorder=6)
+                    fontweight="bold", color=plot_style.INK, zorder=6)
         placed.append((ya[i], yb[i]))
-        params = ", ".join(f"{SHORT[p]} {_format_value(sweep.cols[p][i])}"
-                           for p in PRIMARY)
+        params = ", ".join(
+            f"{sweep_parameters.SHORT[p]} {_format_value(sweep.cols[p][i])}"
+            for p in sweep_parameters.PRIMARY
+        )
         key_lines.append(f"{n_mark}  " + " & ".join(texts)
                          + f"  ({params})")
         for text in texts:
             table.append(dict(mark=text, map_file=str(names[i]),
                               **{f"{la} score": ya[i], f"{lb} score": yb[i]},
                               **{p: sweep.cols[p][i] for p in sweep.params}))
-    ax.text(0.97, 0.03, "\n".join(key_lines), transform=ax.transAxes,
-            ha="right", va="bottom", fontsize=6, color=INK, linespacing=1.5,
-            bbox=dict(facecolor=SURFACE, edgecolor="none", pad=2.0))
+    ax.text(
+        0.97,
+        0.03,
+        "\n".join(key_lines),
+        transform=ax.transAxes,
+        ha="right",
+        va="bottom",
+        fontsize=6,
+        color=plot_style.INK,
+        linespacing=1.5,
+        bbox=dict(facecolor=plot_style.SURFACE, edgecolor="none", pad=2.0),
+    )
     ax.set_xlim(lo - pad, hi + pad)
     ax.set_ylim(lo - pad, hi + pad)
     # Correlation over maps with both scores defined.
     both = np.isfinite(ya) & np.isfinite(yb)
     r = np.corrcoef(ya[both], yb[both])[0, 1]
     ax.text(0.03, 0.97, f"Pearson r = {r:.2f}", transform=ax.transAxes,
-            va="top", color=INK2, fontsize=6.5)
+            va="top", color=plot_style.INK2, fontsize=6.5)
     ax.set_xlabel(f"{la}: {score_axis_label(metric, weight)}")
     ax.set_ylabel(f"{lb}: {score_axis_label(metric, weight)}")
     ax.set_aspect("equal")
     cb = fig.colorbar(sc, ax=ax, shrink=0.8, pad=0.02, aspect=25)
-    cb.set_label("k (higher = stricter threshold)", color=INK2)
+    cb.set_label("k (higher = stricter threshold)", color=plot_style.INK2)
     cb.outline.set_visible(False)
     cb.ax.tick_params(length=0)
     cb.solids.set_rasterized(True)
@@ -1071,7 +971,7 @@ def make_figures(overlap_dir, out_dir=None, metric="TSS", weight=1.0,
     Parameters
     ----------
     overlap_dir : str or pathlib.Path
-        Output folder of :mod:`capella_flood.overlap` (or its
+        Output folder of :mod:`capella_flood.stage2_score_maps` (or its
         ``overlap_all.csv``).
     out_dir : str, optional
         Destination (default ``<overlap_dir>/figures``).
@@ -1102,8 +1002,10 @@ def make_figures(overlap_dir, out_dir=None, metric="TSS", weight=1.0,
     # Files only, no display needed.
     import matplotlib
     matplotlib.use("Agg")
-    if metric not in overlap.METRICS:
-        raise ValueError(f"metric must be one of {overlap.METRICS}")
+    if metric not in observation_scoring.METRICS:
+        raise ValueError(
+            f"metric must be one of {observation_scoring.METRICS}"
+        )
     if weight != 1 and metric != "TSS":
         raise ValueError("weight modifies TSS; use it with metric='TSS'")
     sweep = ScoredSweep(overlap_dir, combine)
@@ -1121,7 +1023,7 @@ def make_figures(overlap_dir, out_dir=None, metric="TSS", weight=1.0,
                        for p in sweep.params),
              ", ".join(lab for lab, _ in sweep.layers),
              score_axis_label(metric, weight))
-    apply_plot_style()
+    plot_style.apply_plot_style()
     written = {}
 
     def emit(name, fig, table):
@@ -1136,8 +1038,8 @@ def make_figures(overlap_dir, out_dir=None, metric="TSS", weight=1.0,
         table : list of dict
             Data behind it.
         """
-        written[name] = save_figure(fig, out_dir, name, formats)
-        write_table_csv(out_dir / f"{name}.csv", table)
+        written[name] = plot_style.save_figure(fig, out_dir, name, formats)
+        plot_style.write_table_csv(out_dir / f"{name}.csv", table)
         written[name].append(str(out_dir / f"{name}.csv"))
         LOG.info("wrote %s (%s)", name,
                  ", ".join(Path(p).suffix[1:] for p in written[name]))
@@ -1149,10 +1051,15 @@ def make_figures(overlap_dir, out_dir=None, metric="TSS", weight=1.0,
     emit("fig3_variance_decomposition", fig, table)
     # The headline numbers.
     for label, _ in sweep.layers:
-        LOG.info("variance of the score explained (%s): %s", label,
-                 ", ".join(f"{SHORT[p]} {100 * idx[label][p][0]:.0f}% "
-                           f"alone / {100 * idx[label][p][1]:.0f}% total"
-                           for p in sweep.params))
+        LOG.info(
+            "variance of the score explained (%s): %s",
+            label,
+            ", ".join(
+                f"{sweep_parameters.SHORT[p]} {100 * idx[label][p][0]:.0f}% "
+                f"alone / {100 * idx[label][p][1]:.0f}% total"
+                for p in sweep.params
+            ),
+        )
     emit("fig4_tradeoff", *fig_tradeoff(sweep, metric, weight))
     # W from 0 to max_weight in steps of 0.01.
     weights = np.round(np.arange(0.0, max_weight + 1e-9, 0.01), 4)
@@ -1179,26 +1086,36 @@ def main(argv=None):
     """
     ap = argparse.ArgumentParser(
         description="Sensitivity figures from a scored parameter sweep",
-        epilog="example: python -m capella_flood.sensitivity "
+        epilog="example: python -m capella_flood.stage3a_sensitivity_figures "
                "results/event1/overlap -w 2.5")
-    ap.add_argument("overlap_dir",
-                    help="output folder of capella_flood.overlap (with "
-                         "overlap_all.csv)")
+    ap.add_argument(
+        "overlap_dir",
+        help="output folder of capella_flood.stage2_score_maps (with "
+        "overlap_all.csv)",
+    )
     ap.add_argument("-o", "--out",
                     help="figure folder (default <overlap_dir>/figures)")
-    ap.add_argument("--metric", choices=overlap.METRICS, default="TSS",
-                    help="score shown (default TSS)")
+    ap.add_argument(
+        "--metric",
+        choices=observation_scoring.METRICS,
+        default="TSS",
+        help="score shown (default TSS)",
+    )
     ap.add_argument("-w", "--weight", type=float, default=1.0,
                     help="false-alarm weight W: score = hit - W x false "
                          "alarm (default 1 = TSS)")
-    ap.add_argument("--combine", choices=overlap.COMBINES, default="union",
-                    help="how 'Combined' is formed")
+    ap.add_argument(
+        "--combine",
+        choices=observation_scoring.COMBINES,
+        default="union",
+        help="how 'Combined' is formed",
+    )
     ap.add_argument("--max-weight", type=float, default=5.0,
                     help="largest W in the weight figure (default 5)")
     ap.add_argument("--formats", nargs="+", default=["pdf", "png"],
                     help="figure formats (default pdf png)")
     a = ap.parse_args(argv)
-    workflow.configure_console_logging()
+    run_logging.configure_console_logging()
     make_figures(a.overlap_dir, a.out, a.metric, a.weight, a.combine,
                  a.max_weight, tuple(a.formats))
     return 0

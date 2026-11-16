@@ -10,23 +10,28 @@ import json
 # Request inspection
 import urllib.parse
 
-# Array maths
+# Array math
 import numpy as np
 
 # Test framework
 import pytest
 
-# Modules under test
-from capella_flood import grid, raster, vector, water
+# Building blocks under test
+from capella_flood.core import (
+    analysis_grid,
+    geotiff_io,
+    permanent_water,
+    shapefile_io,
+)
 
 # Raster types
-from capella_flood.raster import TiffCRS, build_epsg_geokeys
+from capella_flood.core.geotiff_io import TiffCRS, build_epsg_geokeys
 
 # Helpers
 from conftest import UTM_EPSG, write_float
 
 # Minimal shapefile writer
-from test_overlap import write_shapefile
+from test_stage2_score_maps import write_shapefile
 
 # UTM 15N
 UTM = TiffCRS(build_epsg_geokeys(UTM_EPSG))
@@ -46,7 +51,7 @@ UTM15_WKT = (
 
 
 def rect(c0, r0, c1, r1):
-    """Return a ring (UTM metres) around a block of test-grid pixels.
+    """Return a ring (UTM meters) around a block of test-grid pixels.
 
     The block spans pixel columns c0:c1 and rows r0:r1.
     """
@@ -62,8 +67,8 @@ def rect(c0, r0, c1, r1):
 
 
 def lonlat(col, row):
-    """lon, lat of a grid pixel centre."""
-    lat, lon = grid.utm_to_latlon(X0 + col + 0.5, Y0 - row - 0.5, 15)
+    """lon, lat of a grid pixel center."""
+    lat, lon = analysis_grid.utm_to_latlon(X0 + col + 0.5, Y0 - row - 0.5, 15)
     return [float(lon), float(lat)]
 
 
@@ -73,7 +78,7 @@ def lonlat(col, row):
 def test_vectorized_fill_matches_point_in_polygon(rng):
     """The scan-line fill equals a brute-force even-odd test.
 
-    Checked at every pixel centre for a concave shape with a hole.
+    Checked at every pixel center for a concave shape with a hole.
     """
     ang = np.linspace(0, 2 * np.pi, 400, endpoint=False)
     # Star-like, jagged outline
@@ -83,7 +88,7 @@ def test_vectorized_fill_matches_point_in_polygon(rng):
         [60 + radius * np.cos(ang), 50 + radius * np.sin(ang)]
     )
     hole = np.array([[55, 45], [65, 45], [65, 55], [55, 55]], float)
-    row0, mask = vector.fill_polygon([outer, hole], SHAPE)
+    row0, mask = shapefile_io.fill_polygon([outer, hole], SHAPE)
     full = np.zeros(SHAPE, bool)
     full[row0 : row0 + mask.shape[0]] = mask
     cc, rr = np.meshgrid(np.arange(SHAPE[1]) + 0.5, np.arange(SHAPE[0]) + 0.5)
@@ -103,7 +108,7 @@ def test_vectorized_fill_matches_point_in_polygon(rng):
 
 def test_polygon_clipped_by_the_grid_edge():
     """Polygons extending beyond the grid fill the part inside it."""
-    m = vector.burn_polygons([[rect(-50, -50, 30, 20)]], T, SHAPE)
+    m = shapefile_io.burn_polygons([[rect(-50, -50, 30, 20)]], T, SHAPE)
     assert m[:20, :30].all() and m.sum() == 20 * 30
 
 
@@ -151,8 +156,10 @@ def test_fetch_nhd_polygons_paging_and_mask(tmp_path, monkeypatch):
         path.write_text(json.dumps(pages[(layer, int(q["resultOffset"][0]))]))
         return path
 
-    monkeypatch.setattr(water.ancillary, "download_cached", fake_fetch)
-    masks = water.build_water_masks(
+    monkeypatch.setattr(
+        permanent_water.download_cache, "download_cached", fake_fetch
+    )
+    masks = permanent_water.build_water_masks(
         {"source": "nhd"}, T, SHAPE, UTM, tmp_path, [0.0], (1.0, 1.0)
     )
     m = masks[0.0]
@@ -182,7 +189,7 @@ def test_nhd_error_document_is_raised_and_not_cached(tmp_path, tile_server):
         json.dumps({"error": {"code": 400, "message": "Invalid query"}})
     )
     with pytest.raises(RuntimeError, match="Invalid query"):
-        water.combined_water_mask(
+        permanent_water.combined_water_mask(
             {"source": "nhd", "nhd": {"url": f"{base}/nhd"}},
             T,
             SHAPE,
@@ -204,7 +211,7 @@ def test_vector_polygons_and_inverted_land_polygons(tmp_path):
     shp = write_shapefile(
         tmp_path / "water.shp", [[rect(0, 0, 120, 30)]], wkt=UTM15_WKT
     )
-    m = water.combined_water_mask(
+    m = permanent_water.combined_water_mask(
         {"source": "vector", "path": str(shp)}, T, SHAPE, UTM, tmp_path
     )
     assert m[:30].all() and not m[30:].any()
@@ -212,7 +219,7 @@ def test_vector_polygons_and_inverted_land_polygons(tmp_path):
     land = write_shapefile(
         tmp_path / "land.shp", [[rect(-10, 30, 130, 110)]], wkt=UTM15_WKT
     )
-    m2 = water.combined_water_mask(
+    m2 = permanent_water.combined_water_mask(
         {"source": "vector", "path": str(land), "invert": True},
         T,
         SHAPE,
@@ -255,16 +262,16 @@ def test_coastline_polyline_with_seed(tmp_path):
     ys = 40 + 10 * np.sin(xs / 9)
     line = np.column_stack([X0 + xs, Y0 - ys])
     shp = write_lines(tmp_path / "coast.shp", [line])
-    assert vector.read_shapefile(shp).kind == "line"
+    assert shapefile_io.read_shapefile(shp).kind == "line"
     # A point in the northern sea
     cfg = {"source": "vector", "path": str(shp), "seeds": [lonlat(60, 5)]}
-    m = water.combined_water_mask(cfg, T, SHAPE, UTM, tmp_path)
+    m = permanent_water.combined_water_mask(cfg, T, SHAPE, UTM, tmp_path)
     rows = np.arange(SHAPE[0])[:, None] + 0.5
     shore = 40 + 10 * np.sin((np.arange(SHAPE[1]) + 0.5) / 9)[None, :]
     # Correct side, no leak through the line
     assert m[rows < shore - 1.5].all() and not m[rows > shore + 1.5].any()
     with pytest.raises(ValueError, match="seeds"):
-        water.combined_water_mask(
+        permanent_water.combined_water_mask(
             {"source": "vector", "path": str(shp)}, T, SHAPE, UTM, tmp_path
         )
 
@@ -279,8 +286,8 @@ def test_file_raster_classes(tmp_path):
     data[30:40] = 11
     path = write_float(tmp_path / "lc.tif", data, T, nodata=None)
     # Grid CRS as the active backend reads it (as in the workflow)
-    crs = raster.read_raster_header(path).crs
-    m = water.combined_water_mask(
+    crs = geotiff_io.read_raster_header(path).crs
+    m = permanent_water.combined_water_mask(
         {"source": "file", "path": str(path), "classes": [21]},
         T,
         SHAPE,
@@ -288,7 +295,7 @@ def test_file_raster_classes(tmp_path):
         tmp_path,
     )
     assert m[:30].all() and not m[30:].any()
-    assert water.combined_water_mask(
+    assert permanent_water.combined_water_mask(
         {"source": "file", "path": str(path)}, T, SHAPE, crs, tmp_path
     )[:40].all()
 
@@ -299,11 +306,15 @@ def test_removed_and_unknown_sources():
     None disables masking.
     """
     with pytest.raises(ValueError, match="removed"):
-        water.combined_water_mask({"source": "naip"}, T, SHAPE, UTM, ".")
+        permanent_water.combined_water_mask(
+            {"source": "naip"}, T, SHAPE, UTM, "."
+        )
     with pytest.raises(ValueError, match="must be one of"):
-        water.combined_water_mask({"source": "osm"}, T, SHAPE, UTM, ".")
+        permanent_water.combined_water_mask(
+            {"source": "osm"}, T, SHAPE, UTM, "."
+        )
     assert (
-        water.build_water_masks(
+        permanent_water.build_water_masks(
             {"source": "none"}, T, SHAPE, UTM, ".", [0.0], (1, 1)
         )
         is None
@@ -314,15 +325,15 @@ def test_removed_and_unknown_sources():
 # buffer
 # --------------------------------------------------------------------------
 def test_buffer_grows_and_shrinks_by_distance():
-    """+b adds land pixels within b metres of water.
+    """+b adds land pixels within b meters of water.
 
-    -b removes water pixels within b metres of land.
+    -b removes water pixels within b meters of land.
     """
     m = np.zeros((60, 60), bool)
     # Water rows 0-19
     m[:20] = True
     # 2 m pixels
-    out = water.buffer_water_mask(m, [0.0, 4.0, -4.0], (2.0, 2.0))
+    out = permanent_water.buffer_water_mask(m, [0.0, 4.0, -4.0], (2.0, 2.0))
     assert out[0.0] is m
     # 2 px more
     assert out[4.0][:22].all() and not out[4.0][22:].any()
@@ -338,11 +349,11 @@ def test_file_tiles_in_another_utm_zone_and_extra_sources(tmp_path):
     tiles = tmp_path / "ccap_water"
     tiles.mkdir()
     # Grid corners
-    lat, lon = grid.utm_to_latlon(
+    lat, lon = analysis_grid.utm_to_latlon(
         np.array([X0, X0 + 120.0]), np.array([Y0, Y0 - 100.0]), 15
     )
     # The same corners in zone 14 (NAD83 / UTM 14N = EPSG 26914)
-    e, n = grid.latlon_to_utm(lat, lon, 14)
+    e, n = analysis_grid.latlon_to_utm(lat, lon, 14)
     xmid = 0.5 * (e.min() + e.max())
     # Two side-by-side tiles
     for i, (x0, x1) in enumerate(((e.min() - 50, xmid), (xmid, e.max() + 50))):
@@ -352,12 +363,12 @@ def test_file_tiles_in_another_utm_zone_and_extra_sources(tmp_path):
         # Northern half of each tile: water
         data[: h // 2] = 1
         t = (float(x0), 1.0, 0.0, float(n.max() + 50), 0.0, -1.0)
-        raster.write_raster(
+        geotiff_io.write_raster(
             tiles / f"tile{i}.tif",
-            raster.Raster(data, t, TiffCRS(build_epsg_geokeys(26914)), 0),
+            geotiff_io.Raster(data, t, TiffCRS(build_epsg_geokeys(26914)), 0),
             backend="tifffile",
         )
-    m = water.combined_water_mask(
+    m = permanent_water.combined_water_mask(
         {"source": "file", "path": str(tiles)}, T, SHAPE, UTM, tmp_path
     )
     # Northern part of the grid, both tiles used
@@ -366,7 +377,7 @@ def test_file_tiles_in_another_utm_zone_and_extra_sources(tmp_path):
     shp = write_shapefile(
         tmp_path / "south.shp", [[rect(0, 90, 120, 100)]], wkt=UTM15_WKT
     )
-    both = water.combined_water_mask(
+    both = permanent_water.combined_water_mask(
         {
             "source": "vector",
             "path": str(shp),
@@ -380,12 +391,12 @@ def test_file_tiles_in_another_utm_zone_and_extra_sources(tmp_path):
     np.testing.assert_array_equal(
         both,
         m
-        | water.combined_water_mask(
+        | permanent_water.combined_water_mask(
             {"source": "vector", "path": str(shp)}, T, SHAPE, UTM, tmp_path
         ),
     )
     with pytest.raises(ValueError, match="removed"):
-        water.combined_water_mask(
+        permanent_water.combined_water_mask(
             {"source": "nhd", "extra": [{"source": "jrc_gsw"}]},
             T,
             SHAPE,

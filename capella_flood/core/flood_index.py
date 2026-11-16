@@ -1,10 +1,10 @@
-"""NDFI change detection and flood-map post-processing.
+"""The NDFI flood index: change detection and flood-map post-processing.
 
 Where this fits
 ---------------
-This module holds the image maths of the method. The workflow
-(:mod:`capella_flood.workflow`) calls these functions in order; nothing
-here reads or writes files.
+This module holds the image math of the method. Stage 1
+(``stage1_map_flooding``) calls these functions in order; nothing here
+reads or writes files.
 
 It is a Python port of the NDFI branch of the Hamidi et al. (2023) Google
 Earth Engine script:
@@ -44,10 +44,11 @@ from __future__ import annotations
 # ceil for pixel counts.
 import math
 
-# Array maths.
+# Array math.
 import numpy as np
 # Focal filtering (ndimage, signal) and connected components (ndimage).
 from scipy import ndimage, signal
+
 
 # Supported NDFI input domains.
 MODES = ("db_abs", "linear")
@@ -293,7 +294,7 @@ def estimate_radiometric_offset(pre_db, post_db, stable=None, method="mode",
     # Gaussian smoothing suppresses bin-to-bin noise.
     smooth = ndimage.gaussian_filter1d(hist.astype(np.float64),
                                        smooth_db / bin_db)
-    # The most frequent difference: centre of the highest bin.
+    # The most frequent difference: center of the highest bin.
     peak = int(np.argmax(smooth))
     mode = float(0.5 * (edges[peak] + edges[peak + 1]))
     # The median, for comparison and for method="median".
@@ -348,14 +349,14 @@ def make_circular_kernel(radius_m, pixel_size):
     Returns
     -------
     numpy.ndarray of float32
-        1 inside the disc (centre distance <= radius), 0 outside.
+        1 inside the disc (center distance <= radius), 0 outside.
     """
     # Absolute pixel size.
     dx, dy = (abs(float(v)) for v in pixel_size)
     # Half-widths of the kernel in pixels.
     rx = int(np.floor(radius_m / dx + 1e-9))
     ry = int(np.floor(radius_m / dy + 1e-9))
-    # Offsets of every kernel cell from the centre, in metres.
+    # Offsets of every kernel cell from the center, in meters.
     yy, xx = np.meshgrid(np.arange(-ry, ry + 1) * dy,
                          np.arange(-rx, rx + 1) * dx, indexing="ij")
     # Cells within the radius (with a tiny tolerance for round-off).
@@ -400,7 +401,7 @@ def focal_mean(image, radius_m, pixel_size):
         kernel = make_circular_kernel(radius_m, pixel_size)
     else:
         kernel = np.ones((1, 1), np.float32)
-    # A single-cell kernel has no neighbours: nothing to smooth.
+    # A single-cell kernel has no neighbors: nothing to smooth.
     if kernel.size == 1:
         return img.copy()
     # Normalized convolution: smooth the zero-filled image and the
@@ -420,7 +421,7 @@ def focal_mean(image, radius_m, pixel_size):
         den = signal.oaconvolve(valid.astype(np.float32), kernel,
                                 mode="same")
     # Counts are integers (up to FFT round-off), so 0.5 separates "no
-    # valid neighbour" from "some".
+    # valid neighbor" from "some".
     ok = valid & (den > 0.5)
     return np.where(ok, num / np.maximum(den, 1e-12),
                     np.nan).astype(np.float32)
@@ -558,15 +559,15 @@ def apply_threshold(values, threshold, direction):
 def slope_from_dem(dem, pixel_size):
     """Compute terrain slope in degrees from central differences.
 
-    Matches ``ee.Terrain.slope``, which uses the 4-connected neighbours of
+    Matches ``ee.Terrain.slope``, which uses the 4-connected neighbors of
     each pixel. Edges use one-sided differences; NaN propagates.
 
     Parameters
     ----------
     dem : array_like
-        Elevation in metres (NaN for no data).
+        Elevation in meters (NaN for no data).
     pixel_size : tuple of float
-        ``(xres, yres)`` in metres.
+        ``(xres, yres)`` in meters.
 
     Returns
     -------
@@ -583,7 +584,7 @@ def slope_from_dem(dem, pixel_size):
     """
     # Elevations in float64.
     z = np.asarray(dem, dtype=np.float64)
-    # Elevation change per metre along rows (y) and columns (x).
+    # Elevation change per meter along rows (y) and columns (x).
     dzdy, dzdx = np.gradient(z, abs(pixel_size[1]), abs(pixel_size[0]))
     # Slope angle of the gradient vector.
     return np.degrees(np.arctan(np.hypot(dzdx, dzdy))).astype(np.float32)
@@ -599,13 +600,13 @@ def gentle_slope_mask(slope, max_slope_deg=5.0, mask_missing=False):
     max_slope_deg : float, default 5.0
         Steepest allowed slope.
     mask_missing : bool, default False
-        Mask pixels without DEM data (GEE behaviour). The default keeps
+        Mask pixels without DEM data (GEE behavior). The default keeps
         them, because missing DEM is mostly open water along coasts.
 
     Returns
     -------
     numpy.ndarray of bool
-        Pixels that may be labelled flood.
+        Pixels that may be labeled flood.
 
     References
     ----------
@@ -631,9 +632,9 @@ def min_pixels_for_area(area_m2, pixel_size):
     Parameters
     ----------
     area_m2 : float
-        Minimum mapping unit in square metres.
+        Minimum mapping unit in square meters.
     pixel_size : tuple of float
-        ``(xres, yres)`` in metres.
+        ``(xres, yres)`` in meters.
 
     Returns
     -------
@@ -647,10 +648,10 @@ def min_pixels_for_area(area_m2, pixel_size):
 
 
 class ConnectedRegions:
-    """Connected flood regions, labelled once and filtered by size often.
+    """Connected flood regions, labeled once and filtered by size often.
 
     The sweep tests several minimum areas on the same candidate mask.
-    Labelling is the expensive step, so it is done once here and each
+    Labeling is the expensive step, so it is done once here and each
     minimum area then only needs a cheap lookup.
 
     Parameters

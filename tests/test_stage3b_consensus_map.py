@@ -6,23 +6,26 @@ Covers counts, ensemble scores, per-feature detection and the figure.
 # Tables
 import csv
 
-# Array maths
+# Array math
 import numpy as np
 
 # Test framework
 import pytest
 
-# Modules under test
-from capella_flood import consensus, ndfi, overlap, raster, workflow
+# Building blocks under test
+from capella_flood.core import flood_index, geotiff_io, sweep_parameters
+
+# Stage programs under test
+from capella_flood import stage2_score_maps, stage3b_consensus_map
 
 # Synthetic maps and shapefiles
-from test_overlap import SHAPE, box, write_map, write_shapefile
+from test_stage2_score_maps import SHAPE, box, write_map, write_shapefile
 
 
 def _scored_sweep(tmp_path):
     """Four maps: three find road 1 (one also road 2), one finds nothing.
 
-    Scored by the overlap step.
+    Scored by stage 2.
     """
     roads = write_shapefile(
         tmp_path / "Roads.shp", [[box(20, 20, 40, 30)], [box(60, 20, 80, 30)]]
@@ -36,11 +39,11 @@ def _scored_sweep(tmp_path):
         2.0: (0, 0, 0),
     }.items():
         data = np.zeros(SHAPE, np.uint8)
-        data[20:30, 20:40] = ndfi.FLOOD if r1 else ndfi.DRY
-        data[20:30, 60:80] = ndfi.FLOOD if r2 else ndfi.DRY
+        data[20:30, 20:40] = flood_index.FLOOD if r1 else flood_index.DRY
+        data[20:30, 60:80] = flood_index.FLOOD if r2 else flood_index.DRY
         if noise:
-            data[150:160, 150:160] = ndfi.FLOOD
-        data[190:, :] = ndfi.MASKED
+            data[150:160, 150:160] = flood_index.FLOOD
+        data[190:, :] = flood_index.MASKED
         params = dict(
             focal_radius_m=5.0,
             max_slope_deg=5.0,
@@ -49,7 +52,9 @@ def _scored_sweep(tmp_path):
             min_area_m2=10.0,
         )
         write_map(
-            out / "maps" / f"flood_{workflow.combination_tag(params)}.tif",
+            out
+            / "maps"
+            / f"flood_{sweep_parameters.combination_tag(params)}.tif",
             data,
         )
         rows.append(
@@ -63,7 +68,9 @@ def _scored_sweep(tmp_path):
         w = csv.DictWriter(fh, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
-    overlap.score_and_rank_maps([str(out)], [str(roads)], area="scene")
+    stage2_score_maps.score_and_rank_maps(
+        [str(out)], [str(roads)], area="scene"
+    )
     return out / "overlap"
 
 
@@ -73,7 +80,7 @@ def test_counts_ensemble_and_features(tmp_path):
     Counts, ensemble levels and feature shares follow.
     """
     ov = _scored_sweep(tmp_path)
-    res = consensus.build_consensus(ov, top=3, figure=False)
+    res = stage3b_consensus_map.build_consensus(ov, top=3, figure=False)
     assert sorted(res["maps"]) == sorted(
         [
             "flood_r5_k0.5_a10_s5_w0.tif",
@@ -81,7 +88,7 @@ def test_counts_ensemble_and_features(tmp_path):
             "flood_r5_k1.5_a10_s5_w0.tif",
         ]
     )
-    counts = raster.read_raster(res["geotiff"]).data
+    counts = geotiff_io.read_raster(res["geotiff"]).data
     assert (
         counts[25, 30] == 3
         and counts[25, 70] == 1
@@ -110,7 +117,7 @@ def test_ranking_options_and_figure(tmp_path):
     """
     pytest.importorskip("matplotlib")
     ov = _scored_sweep(tmp_path)
-    res = consensus.build_consensus(
+    res = stage3b_consensus_map.build_consensus(
         ov, top=1, ranking="Roads", weight=50, formats=("png",)
     )
     # Finds both roads with no false alarm
@@ -120,4 +127,4 @@ def test_ranking_options_and_figure(tmp_path):
         for p in res["figure"]
     )
     with pytest.raises(ValueError, match="ranking must be"):
-        consensus.build_consensus(ov, ranking="Nope", figure=False)
+        stage3b_consensus_map.build_consensus(ov, ranking="Nope", figure=False)

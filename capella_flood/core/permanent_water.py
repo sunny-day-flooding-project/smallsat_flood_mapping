@@ -4,10 +4,10 @@ Where this fits
 ---------------
 Change detection maps *new* water, so water that is there in normal
 conditions (the sea, sounds, rivers, ponds) is removed from the flood map.
-The workflow calls :func:`build_water_masks` once (step 4) and the sweep
+Stage 1 calls :func:`build_water_masks` once (step 4) and the sweep
 then uses one mask per ``water_buffer_m`` value.
 
-The mask is built from vector outlines and burned at pixel centres onto
+The mask is built from vector outlines and burned at pixel centers onto
 the analysis grid, so it is as sharp as the grid (no 10-30 m raster
 blocks), and it never depends on optical imagery or on the SAR
 backscatter itself: wind-roughened water can be as bright as land at
@@ -54,7 +54,7 @@ Vector shorelines are not exactly where the water is on the day of the
 scans (mapping scale, tide, erosion). ``water_buffer_m`` grows the mask by
 that distance into the land (positive values) or shrinks it (negative
 values). It can be swept like the other parameters and ranked with
-:mod:`capella_flood.overlap`.
+:mod:`capella_flood.stage2_score_maps`.
 """
 
 # Postpone evaluation of type annotations.
@@ -71,13 +71,15 @@ import urllib.parse
 # Filesystem paths.
 from pathlib import Path
 
-# Array maths.
+# Array math.
 import numpy as np
 # Distance transforms (buffers) and region labels (coastlines).
 from scipy import ndimage
 
-# Downloads / mosaics, projection, CRS helpers and rasterization.
-from . import ancillary, grid, raster, vector
+# Building blocks used here (see capella_flood/core).
+from . import (analysis_grid, download_cache, geotiff_io, shapefile_io,
+               terrain_slope)
+
 
 # Module logger.
 LOG = logging.getLogger(__name__)
@@ -185,9 +187,11 @@ def fetch_nhd_polygons(cfg, transform, shape, crs, cache_dir):
            https://www.usgs.gov/national-hydrography/nhdplus-high-resolution
     """
     # Grid CRS for the server-side projection.
-    epsg = raster.epsg_from_crs(crs)
+    epsg = geotiff_io.epsg_from_crs(crs)
     # Scene box in degrees.
-    lon0, lat0, lon1, lat1 = grid.grid_lonlat_bounds(transform, shape, epsg)
+    lon0, lat0, lon1, lat1 = analysis_grid.grid_lonlat_bounds(
+        transform, shape, epsg
+    )
     # ~200 m margin so shorelines just outside the grid still close their
     # polygons.
     pad = 0.002
@@ -206,7 +210,7 @@ def fetch_nhd_polygons(cfg, transform, shape, crs, cache_dir):
         for page in range(NHD_MAX_PAGES):
             url = build_nhd_query_url(base, NHD_LAYERS[name], bbox, epsg,
                                       ftypes, page * NHD_PAGE)
-            path = ancillary.download_cached(
+            path = download_cache.download_cached(
                 url, cache_dir, timeout=300,
                 label=f"NHDPlus HR {name} features (page {page + 1})",
                 suffix=".json")
@@ -307,14 +311,14 @@ def water_from_vectors(cfg, transform, shape, crs):
         If a shapefile lacks a CRS or holds points.
     """
     # Grid CRS.
-    epsg = vector.epsg_of_grid(crs)
+    epsg = shapefile_io.epsg_of_grid(crs)
     # Polygon and polyline features, in grid coordinates.
     polygons, lines = [], []
     for p in _configured_paths(cfg, "vector"):
-        ly = vector.read_shapefile(p)
+        ly = shapefile_io.read_shapefile(p)
         # A configured EPSG code overrides a missing or wrong .prj.
         if cfg.get("epsg"):
-            ly.crs = vector.crs_from_epsg(cfg["epsg"])
+            ly.crs = shapefile_io.crs_from_epsg(cfg["epsg"])
         elif ly.crs["kind"] == "unknown":
             raise ValueError(f"{ly.path} has no .prj file; set water.epsg")
         if ly.kind == "point":
@@ -322,13 +326,13 @@ def water_from_vectors(cfg, transform, shape, crs):
                              "water; use polygons or lines")
         # Collect into the right list, projected to the grid.
         target = polygons if ly.kind == "polygon" else lines
-        target += [[vector.transform_to_grid_crs(part, ly.crs, epsg)
+        target += [[shapefile_io.transform_to_grid_crs(part, ly.crs, epsg)
                     for part in f] for f in ly.features]
         LOG.info("water vector %s: %d %s feature(s)", Path(ly.path).name,
                  len(ly.features), ly.kind)
     # Burn the polygons (or start empty).
     if polygons:
-        mask = vector.burn_polygons(polygons, transform, shape)
+        mask = shapefile_io.burn_polygons(polygons, transform, shape)
     else:
         mask = np.zeros(shape, bool)
     # Inverted: the polygons are land, so water is outside them.
@@ -371,15 +375,15 @@ def _water_side_of_lines(lines, seeds, transform, shape, epsg):
         raise ValueError("coastline polylines need water.seeds: "
                          "[[lon, lat], ...] points that lie in water")
     # 4-connected line pixels act as a barrier ...
-    barrier = vector.burn_lines(lines, transform, shape)
+    barrier = shapefile_io.burn_lines(lines, transform, shape)
     # ... between 4-connected regions.
     labels, n = ndimage.label(~barrier)
     # Seeds are given in lon / lat: project them to the grid.
-    zone, south = grid.utm_zone_from_epsg(epsg)
+    zone, south = analysis_grid.utm_zone_from_epsg(epsg)
     lon, lat = np.asarray(seeds, np.float64).reshape(-1, 2).T
-    e, nn = grid.latlon_to_utm(lat, lon, zone, south)
+    e, nn = analysis_grid.latlon_to_utm(lat, lon, zone, south)
     # Seed positions as (col, row).
-    px = vector.map_to_pixel(np.column_stack([e, nn]), transform)
+    px = shapefile_io.map_to_pixel(np.column_stack([e, nn]), transform)
     # Labels of the regions that contain a seed.
     water_labels = set()
     for (c, r), (lo, la) in zip(px, zip(lon, lat)):
@@ -443,7 +447,7 @@ def _grid_to_source_crs(x, y, grid_epsg, src):
     grid_epsg : int
         EPSG code of the grid.
     src : dict
-        Target CRS (see :func:`vector.crs_from_epsg`).
+        Target CRS (see :func:`shapefile_io.crs_from_epsg`).
 
     Returns
     -------
@@ -455,26 +459,27 @@ def _grid_to_source_crs(x, y, grid_epsg, src):
     ValueError
         If the CRS needs pyproj and it is not installed.
     """
-    zone, south = grid.utm_zone_from_epsg(grid_epsg)
+    zone, south = analysis_grid.utm_zone_from_epsg(grid_epsg)
     # UTM -> UTM (possibly another zone) through lat / lon.
     if src["kind"] == "utm":
-        lat, lon = grid.utm_to_latlon(x, y, zone, south)
-        return grid.latlon_to_utm(lat, lon, src["zone"], src["south"])
+        lat, lon = analysis_grid.utm_to_latlon(x, y, zone, south)
+        return analysis_grid.latlon_to_utm(lat, lon, src["zone"], src["south"])
     # UTM -> lon / lat.
     if src["kind"] == "geographic":
-        lat, lon = grid.utm_to_latlon(x, y, zone, south)
+        lat, lon = analysis_grid.utm_to_latlon(x, y, zone, south)
         return lon, lat
     # Anything else needs PROJ.
-    if vector.pyproj is None:
+    if shapefile_io.pyproj is None:
         raise ValueError("this raster CRS needs pyproj")
-    tr = vector.pyproj.Transformer.from_crs(grid_epsg, src["epsg"],
-                                            always_xy=True)
+    tr = shapefile_io.pyproj.Transformer.from_crs(
+        grid_epsg, src["epsg"], always_xy=True
+    )
     return tr.transform(x, y)
 
 
 def sample_rasters_on_grid(layers, transform, shape, grid_epsg,
                            chunk_rows=256):
-    """Sample (tiled) rasters at the grid pixel centres (nearest neighbour).
+    """Sample (tiled) rasters at the grid pixel centers (nearest neighbor).
 
     Parameters
     ----------
@@ -516,8 +521,8 @@ def sample_rasters_on_grid(layers, transform, shape, grid_epsg,
         sources[name] = []
         for t in tiles:
             # Tile CRS.
-            hd = raster.read_raster_header(t)
-            src = vector.crs_from_epsg(raster.epsg_from_crs(hd.crs))
+            hd = geotiff_io.read_raster_header(t)
+            src = shapefile_io.crs_from_epsg(geotiff_io.epsg_from_crs(hd.crs))
             # Grid outline in the tile CRS.
             sx, sy = _grid_to_source_crs(ex, ey, grid_epsg, src)
             # Tile pixel window enclosing the outline, with 2 px margin.
@@ -527,17 +532,17 @@ def sample_rasters_on_grid(layers, transform, shape, grid_epsg,
             r0 = math.floor((np.max(sy) - ty0) / tdy) - 2
             r1 = math.ceil((np.min(sy) - ty0) / tdy) + 2
             # Read only that window (None if the tile misses the grid).
-            win = raster.read_window(t, r0, r1, c0, c1)
+            win = geotiff_io.read_window(t, r0, r1, c0, c1)
             if win is not None:
                 sources[name].append((win.data, win.transform, src))
         LOG.info("%s: %d of %d tile(s) overlap the grid", name,
                  len(sources[name]), len(tiles))
-    # Sample at the grid pixel centres, chunk by chunk.
+    # Sample at the grid pixel centers, chunk by chunk.
     for a in range(0, h, chunk_rows):
         b = min(h, a + chunk_rows)
         cx, cy = np.meshgrid(x0 + (np.arange(w) + 0.5) * dx,
                              y0 + (np.arange(a, b) + 0.5) * dy)
-        # Projected centres, computed once per source CRS.
+        # Projected centers, computed once per source CRS.
         cache = {}
         for name, srcs in sources.items():
             # View of this layer's output rows (written in place).
@@ -548,7 +553,7 @@ def sample_rasters_on_grid(layers, transform, shape, grid_epsg,
                 if key not in cache:
                     cache[key] = _grid_to_source_crs(cx, cy, grid_epsg, src)
                 sx, sy = cache[key]
-                # Window pixel containing each centre.
+                # Window pixel containing each center.
                 col = np.floor((sx - wx0) / wdx).astype(np.int64)
                 row = np.floor((sy - wy0) / wdy).astype(np.int64)
                 # Inside the window and not yet filled by an earlier tile.
@@ -563,8 +568,8 @@ def water_from_rasters(cfg, transform, shape, crs):
 
     Values in ``classes`` (default: any non-zero value) are water. Rasters
     in a WGS84 / NAD83 UTM or geographic CRS are sampled window by window
-    at the grid pixel centres (nearest neighbour); others are warped with
-    :func:`ancillary.mosaic_on_grid`.
+    at the grid pixel centers (nearest neighbor); others are warped with
+    :func:`terrain_slope.mosaic_on_grid`.
 
     Parameters
     ----------
@@ -585,7 +590,7 @@ def water_from_rasters(cfg, transform, shape, crs):
     # Every raster file (folders are expanded into their tiles).
     tifs = [t for p in _configured_paths(cfg, "file")
             for t in list_tif_files(p)]
-    epsg = raster.epsg_from_crs(crs)
+    epsg = geotiff_io.epsg_from_crs(crs)
     classes = cfg.get("classes")
 
     def _is_utm_or_geographic(t):
@@ -601,8 +606,10 @@ def water_from_rasters(cfg, transform, shape, crs):
         bool
             True for UTM or geographic CRSs.
         """
-        tile_epsg = raster.epsg_from_crs(raster.read_raster_header(t).crs)
-        kind = vector.crs_from_epsg(tile_epsg or 0)["kind"]
+        tile_epsg = geotiff_io.epsg_from_crs(
+            geotiff_io.read_raster_header(t).crs
+        )
+        kind = shapefile_io.crs_from_epsg(tile_epsg or 0)["kind"]
         return kind in ("utm", "geographic")
 
     # Rasters that can be sampled with the built-in projection.
@@ -619,8 +626,9 @@ def water_from_rasters(cfg, transform, shape, crs):
     # Remaining rasters are warped onto the grid.
     other = [t for t in tifs if t not in known]
     if other:
-        vals = ancillary.mosaic_on_grid(other, transform, shape, crs,
-                                        "nearest", np.float32, np.nan)
+        vals = terrain_slope.mosaic_on_grid(
+            other, transform, shape, crs, "nearest", np.float32, np.nan
+        )
         ok = np.isfinite(vals)
         have |= ok
         is_water = np.isin(vals, list(classes)) if classes else (vals != 0)
@@ -673,7 +681,7 @@ def _water_mask_for_source(cfg, transform, shape, crs, cache_dir):
         # Download the polygons, then burn them onto the grid.
         polygons = fetch_nhd_polygons(cfg.get("nhd") or {}, transform,
                                       shape, crs, cache_dir)
-        return vector.burn_polygons(polygons, transform, shape)
+        return shapefile_io.burn_polygons(polygons, transform, shape)
     if source == "vector":
         return water_from_vectors(cfg, transform, shape, crs)
     return water_from_rasters(cfg, transform, shape, crs)
@@ -758,15 +766,15 @@ def buffer_water_mask(mask, buffers_m, pixel_size):
     mask : numpy.ndarray of bool
         Water.
     buffers_m : list of float
-        Distances in metres (0 = unchanged).
+        Distances in meters (0 = unchanged).
     pixel_size : tuple of float
-        ``(xres, yres)`` in metres.
+        ``(xres, yres)`` in meters.
 
     Returns
     -------
     dict
-        ``{buffer: mask}``; a pixel is added when its centre is within
-        ``buffer`` of a water pixel centre (removed likewise for negative
+        ``{buffer: mask}``; a pixel is added when its center is within
+        ``buffer`` of a water pixel center (removed likewise for negative
         values).
     """
     # Results, and the two distance maps (each computed at most once).
@@ -810,7 +818,7 @@ def build_water_masks(cfg, transform, shape, crs, cache_dir, buffers_m,
     buffers_m : list of float
         Swept ``water_buffer_m`` values.
     pixel_size : tuple of float
-        ``(xres, yres)`` in metres.
+        ``(xres, yres)`` in meters.
 
     Returns
     -------

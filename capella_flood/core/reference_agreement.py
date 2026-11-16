@@ -2,12 +2,12 @@
 
 Where this fits
 ---------------
-Optional. When the workflow configuration names a reference flood map
+Optional. When the stage 1 configuration names a reference flood map
 (``reference.mask`` or ``reference.mndwi``), every combination of the
 sweep is scored against it with :func:`agreement_metrics`, and the best
 one is written as ``flood_best_<params>.tif``. Without a reference, use
-:mod:`capella_flood.overlap` to score the maps against field observations
-instead.
+stage 2 (``stage2_score_maps``) to score the maps against field
+observations instead.
 
 Contents
 --------
@@ -26,11 +26,12 @@ of the cloud-free SAR and reference flood areas.
 # Postpone evaluation of type annotations.
 from __future__ import annotations
 
-# Array maths.
+# Array math.
 import numpy as np
 
-# Minimum mapping unit (remove_small_regions).
-from . import ndfi
+# Building blocks used here (see capella_flood/core).
+from . import flood_index
+
 
 # Metrics that can rank the sweep (outputs.select_by).
 METRICS = ("Agr", "ToAgr", "precision", "F1", "UndCldFld")
@@ -101,7 +102,7 @@ def reference_from_mndwi(mndwi_values, threshold=0.4, cloud=None,
     if cloud is not None:
         water &= ~np.asarray(cloud, bool)
     # Minimum mapping unit.
-    return ndfi.remove_small_regions(water, min_pixels)
+    return flood_index.remove_small_regions(water, min_pixels)
 
 
 def agreement_metrics(sar_flood, ref_flood, cloud=None, valid=None,

@@ -4,9 +4,9 @@ Where this fits
 ---------------
 This is the lowest-level module of the package. Every other module uses
 the :class:`Raster` container defined here and the functions that read and
-write GeoTIFFs. The flood-mapping workflow (:mod:`capella_flood.workflow`)
-also uses the Capella-specific functions at the bottom of this file to turn
-the raw digital numbers of a Capella scan into calibrated backscatter.
+write GeoTIFFs. Stage 1 (``stage1_map_flooding``) also uses the
+Capella-specific functions at the bottom of this file to turn the raw
+digital numbers of a Capella scan into calibrated backscatter.
 
 GeoTIFF backends
 ----------------
@@ -46,10 +46,11 @@ from dataclasses import dataclass, field, replace
 # Object-oriented filesystem paths.
 from pathlib import Path
 
-# Array maths.
+# Array math.
 import numpy as np
 # Pure-Python TIFF reader / writer (always available).
 import tifffile
+
 
 # rasterio is optional: use it when installed, otherwise fall back to
 # tifffile.
@@ -441,7 +442,7 @@ def read_raster_header(path, backend=None):
 class RowBlockReader:
     """Read blocks of rows of band 1 without loading the whole image.
 
-    Capella scans can be several gigabytes, so the workflow processes them
+    Capella scans can be several gigabytes, so stage 1 processes them
     a block of rows at a time. This class uses rasterio windows when
     available; otherwise a tifffile memory map (uncompressed files) or, as
     a last resort, a full read of the raw (integer) pixels.
@@ -611,7 +612,7 @@ def _georeferencing_from_tags(tags):
             tuple(int(v) for v in tags[TAG_GEO_KEY_DIRECTORY]),
             tuple(float(v) for v in tags.get(TAG_GEO_DOUBLE_PARAMS, ())),
             str(tags.get(TAG_GEO_ASCII_PARAMS, "")))
-        # PixelIsPoint files reference pixel centres; shift the origin by
+        # PixelIsPoint files reference pixel centers; shift the origin by
         # half a pixel so the transform refers to the upper-left corner.
         if crs.geokey_value(KEY_RASTER_TYPE) == 2:
             x0, dx, rx, y0, ry, dy = transform

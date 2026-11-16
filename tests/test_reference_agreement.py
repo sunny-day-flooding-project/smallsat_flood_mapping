@@ -1,19 +1,21 @@
 """Tests for the agreement metrics and the MNDWI reference."""
 
-# Array maths
+# Array math
 import numpy as np
 
 # Test framework
 import pytest
 
-# Module under test
-from capella_flood import evaluate
+# Building blocks under test
+from capella_flood.core import reference_agreement
 
 
 def test_compute_mndwi_formula():
     """(green - swir) / (green + swir), NaN for zero sums."""
     np.testing.assert_allclose(
-        evaluate.compute_mndwi(np.array([0.3, 0.0]), np.array([0.1, 0.0])),
+        reference_agreement.compute_mndwi(
+            np.array([0.3, 0.0]), np.array([0.1, 0.0])
+        ),
         [0.5, np.nan],
     )
 
@@ -35,7 +37,9 @@ def test_agreement_metrics_hand_example():
     # 3 optical-only pixels
     ref[12:15] = True
     # Metrics
-    m = evaluate.agreement_metrics(sar, ref, cloud, pixel_area=100.0)
+    m = reference_agreement.agreement_metrics(
+        sar, ref, cloud, pixel_area=100.0
+    )
     # Areas in m^2
     assert (m["S"], m["Src"], m["O"], m["B"]) == (1000.0, 700.0, 800.0, 500.0)
     # B / O
@@ -58,7 +62,7 @@ def test_toagr_is_iou_and_valid_domain_excludes_pixels(rng):
     # Random maps
     sar, ref = rng.random(500) > 0.5, rng.random(500) > 0.6
     # No clouds, all valid
-    m = evaluate.agreement_metrics(sar, ref)
+    m = reference_agreement.agreement_metrics(sar, ref)
     # IoU
     assert m["ToAgr"] == pytest.approx(
         100 * np.sum(sar & ref) / np.sum(sar | ref)
@@ -66,7 +70,9 @@ def test_toagr_is_iou_and_valid_domain_excludes_pixels(rng):
     # Evaluate nothing
     valid = np.zeros(500, bool)
     # Empty domain -> NaN
-    assert np.isnan(evaluate.agreement_metrics(sar, ref, valid=valid)["Agr"])
+    assert np.isnan(
+        reference_agreement.agreement_metrics(sar, ref, valid=valid)["Agr"]
+    )
 
 
 def test_reference_from_mndwi_removes_clouds_and_small_regions():
@@ -85,6 +91,6 @@ def test_reference_from_mndwi_removes_clouds_and_small_regions():
     # One cloudy lake pixel
     cloud[0, 0] = True
     # Reference
-    ref = evaluate.reference_from_mndwi(m, 0.4, cloud, min_pixels=4)
+    ref = reference_agreement.reference_from_mndwi(m, 0.4, cloud, min_pixels=4)
     # Cloud and small region removed
     assert ref.sum() == 8 and not ref[0, 0] and not ref[8, 8]

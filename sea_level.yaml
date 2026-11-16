@@ -20,7 +20,7 @@ sweep:                          # single value, list, or {start, stop, step} (in
   k: {start: -2.0, stop: 2.0, step: 0.25}
   min_area_m2: [2, 5, 10, 25, 50, 100, 500]
   max_slope_deg: 5
-  water_buffer_m: 0             # grow (+) / shrink (-) the water mask in metres; e.g. [0, 10, 20] to sweep it
+  water_buffer_m: 0             # grow (+) / shrink (-) the water mask in meters; e.g. [0, 10, 20] to sweep it
 
 ancillary:
   cache_dir: ~/.cache/capella_flood

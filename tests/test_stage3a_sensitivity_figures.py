@@ -12,14 +12,17 @@ import itertools
 # Overlap summary
 import json
 
-# Array maths
+# Array math
 import numpy as np
 
 # Test framework
 import pytest
 
-# Modules under test
-from capella_flood import overlap, sensitivity
+# Building blocks under test
+from capella_flood.core import observation_scoring, statistics
+
+# Stage programs under test
+from capella_flood import stage3a_sensitivity_figures
 
 # Figures need matplotlib
 pytest.importorskip("matplotlib")
@@ -34,7 +37,7 @@ def test_indices_additive_and_pure_interaction():
         np.array(v, float)
         for v in zip(*itertools.product([-1, 0, 1], [-1, 1], [0, 1, 2]))
     )
-    idx = sensitivity.sensitivity_indices(3 * a + b, {"a": a, "b": b, "c": c})
+    idx = statistics.sensitivity_indices(3 * a + b, {"a": a, "b": b, "c": c})
     # Variance contributed by each term
     var_a, var_b = 9 * np.var([-1, 0, 1]), 1.0
     assert idx["a"][0] == pytest.approx(var_a / (var_a + var_b)) and idx["a"][
@@ -42,7 +45,7 @@ def test_indices_additive_and_pure_interaction():
     ] == pytest.approx(idx["a"][0])
     assert idx["c"] == pytest.approx((0.0, 0.0), abs=1e-12)
     # A x b only
-    idx = sensitivity.sensitivity_indices(a * b, {"a": a, "b": b, "c": c})
+    idx = statistics.sensitivity_indices(a * b, {"a": a, "b": b, "c": c})
     assert idx["a"][0] == pytest.approx(0, abs=1e-12) and idx["a"][
         1
     ] == pytest.approx(1)
@@ -111,7 +114,7 @@ def _overlap_dir(tmp_path, stale=False):
 
 def test_best_map_per_weight_matches_the_overlap_front(tmp_path):
     """The winner at each W is the front map whose weight range contains W."""
-    sweep = sensitivity.ScoredSweep(_overlap_dir(tmp_path))
+    sweep = stage3a_sensitivity_figures.ScoredSweep(_overlap_dir(tmp_path))
     rows = [
         dict(
             map=str(sweep.cols["map_file"][i]),
@@ -120,10 +123,12 @@ def test_best_map_per_weight_matches_the_overlap_front(tmp_path):
         )
         for i in range(sweep.n)
     ]
-    front = overlap.pareto_front(rows, "hit", "fa")
-    ranges = overlap.winning_weight_ranges(front, "hit", "fa")
+    front = observation_scoring.pareto_front(rows, "hit", "fa")
+    ranges = observation_scoring.winning_weight_ranges(front, "hit", "fa")
     for w in (0.2, 0.7, 1.0, 1.5, 3.0):
-        win = sensitivity.best_map_per_weight(sweep, "Road", [w])[0]
+        win = stage3a_sensitivity_figures.best_map_per_weight(
+            sweep, "Road", [w]
+        )[0]
         expected = [f for f, (lo, hi) in zip(front, ranges) if lo <= w <= hi]
         assert str(sweep.cols["map_file"][win["index"]]) in [
             f["map"] for f in expected
@@ -136,7 +141,9 @@ def test_figures_and_tables_are_written(tmp_path):
     Stale rows are dropped.
     """
     out = _overlap_dir(tmp_path, stale=True)
-    written = sensitivity.make_figures(out, formats=("png", "pdf"))
+    written = stage3a_sensitivity_figures.make_figures(
+        out, formats=("png", "pdf")
+    )
     assert set(written) == {
         "fig1_response_surfaces",
         "fig2_profiles",
@@ -181,9 +188,9 @@ def test_figures_and_tables_are_written(tmp_path):
     assert len(surf) == 3 * 3 * 5 * 3 and not any(
         r["k"] == "9.0" for r in surf
     )
-    weighted = sensitivity.make_figures(
+    weighted = stage3a_sensitivity_figures.make_figures(
         out, out_dir=tmp_path / "w2", weight=2.0, formats=("png",)
     )
     assert len(weighted) == 6
     with pytest.raises(ValueError, match="metric='TSS'"):
-        sensitivity.make_figures(out, metric="F1", weight=2.0)
+        stage3a_sensitivity_figures.make_figures(out, metric="F1", weight=2.0)

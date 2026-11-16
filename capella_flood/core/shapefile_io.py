@@ -1,13 +1,13 @@
-"""Shapefile polygons, lines and points on the analysis grid.
+"""Read shapefiles and burn their polygons, lines and points onto a grid.
 
 Where this fits
 ---------------
 Vector data enters the package in two places, and both use this module:
 
-* :mod:`capella_flood.overlap` compares swept flood maps with field
+* stage 2 (``stage2_score_maps``) compares swept flood maps with field
   observations (e.g. reported road or yard flooding) and needs those
   polygons burned onto the map grid;
-* :mod:`capella_flood.water` builds the permanent-water mask from water
+* ``core.permanent_water`` builds the permanent-water mask from water
   polygons or coastline polylines.
 
 Contents
@@ -19,15 +19,15 @@ Contents
   transformation from the shapefile's CRS (``.prj``) to the map grid.
   WGS84 / NAD83 geographic, Web Mercator (EPSG:3857, the ArcGIS Online
   default) and WGS84 / NAD83 UTM are handled with the projection code in
-  :mod:`capella_flood.grid`; any other CRS (e.g. a State Plane system)
-  needs ``pyproj``.
+  ``core.analysis_grid``; any other CRS (e.g. a State Plane system) needs
+  ``pyproj``.
 * :func:`fill_polygon` / :func:`burn_polygons`: fast, vectorized even-odd
-  scan-line fill at pixel centres (handles polygons with hundreds of
+  scan-line fill at pixel centers (handles polygons with hundreds of
   thousands of vertices, such as a coastline-scale water body).
 * :func:`burn_lines`: pixels touched by polylines (e.g. a coastline).
 * :func:`rasterize_layer`: burns each feature onto the grid at pixel
-  centres (even-odd rule, so holes are respected). Features too small to
-  contain a pixel centre burn the pixels under their vertices, so no
+  centers (even-odd rule, so holes are respected). Features too small to
+  contain a pixel center burn the pixels under their vertices, so no
   observation is lost on a coarse grid. Points are burned as discs of
   ``point_buffer_m``.
 
@@ -49,11 +49,12 @@ from dataclasses import dataclass, field
 # Filesystem paths.
 from pathlib import Path
 
-# Array maths.
+# Array math.
 import numpy as np
 
-# Projection maths and CRS helpers.
-from . import grid, raster
+# Building blocks used here (see capella_flood/core).
+from . import analysis_grid, geotiff_io
+
 
 # pyproj is optional: only needed for CRSs the built-in code does not
 # know.
@@ -266,7 +267,8 @@ def crs_from_prj(wkt):
     # UTM zone and hemisphere, e.g. "WGS_1984_UTM_Zone_18N" or
     # "NAD83 / UTM zone 18N".
     m = re.search(r"UTM[ _]ZONE[ _](\d{1,2})([NS])", up)
-    # The projected unit must be metres.
+    # The projected unit must be meters. WKT files spell it either "METER"
+    # (ESRI) or "METRE" (EPSG / OGC); both must be accepted.
     unit_m = re.search(r'UNIT\["(METER|METRE)"',
                        up.split("PROJECTION")[-1]) is not None
     # Only WGS84 / NAD83 datums are handled by the built-in code.
@@ -302,7 +304,7 @@ def crs_from_epsg(epsg):
         return {"kind": "web_mercator", "epsg": epsg}
     # WGS84 / UTM north and south.
     if 32601 <= epsg <= 32660 or 32701 <= epsg <= 32760:
-        zone, south = grid.utm_zone_from_epsg(epsg)
+        zone, south = analysis_grid.utm_zone_from_epsg(epsg)
         return {"kind": "utm", "zone": zone, "south": south, "epsg": epsg}
     # NAD83 / UTM north.
     if 26901 <= epsg <= 26923:
@@ -337,7 +339,7 @@ def _to_lonlat(x, y, src):
         return lon, lat
     # Inverse Kruger series.
     if src["kind"] == "utm":
-        lat, lon = grid.utm_to_latlon(x, y, src["zone"], src["south"])
+        lat, lon = analysis_grid.utm_to_latlon(x, y, src["zone"], src["south"])
         return lon, lat
     return None
 
@@ -357,7 +359,7 @@ def transform_to_grid_crs(xy, src, grid_epsg):
     Returns
     -------
     numpy.ndarray, shape (n, 2)
-        Grid coordinates in metres.
+        Grid coordinates in meters.
 
     Raises
     ------
@@ -372,7 +374,7 @@ def transform_to_grid_crs(xy, src, grid_epsg):
         return np.column_stack([x, y])
     # The built-in path needs a WGS84 / UTM target grid.
     try:
-        zone, south = grid.utm_zone_from_epsg(grid_epsg)
+        zone, south = analysis_grid.utm_zone_from_epsg(grid_epsg)
     except ValueError:
         zone = None
     # Same UTM zone (WGS84 or NAD83): identity within ~1 m.
@@ -383,7 +385,7 @@ def transform_to_grid_crs(xy, src, grid_epsg):
     # Go through geographic coordinates with the built-in projections.
     ll = _to_lonlat(x, y, src) if zone is not None else None
     if ll is not None:
-        e, n = grid.latlon_to_utm(ll[1], ll[0], zone, south)
+        e, n = analysis_grid.latlon_to_utm(ll[1], ll[0], zone, south)
         return np.column_stack([e, n])
     # Everything else needs PROJ.
     if pyproj is None:
@@ -416,7 +418,7 @@ def map_to_pixel(xy, transform):
     Returns
     -------
     numpy.ndarray, shape (n, 2)
-        ``(col, row)``; integer values are pixel corners, so the centre of
+        ``(col, row)``; integer values are pixel corners, so the center of
         pixel (0, 0) is (0.5, 0.5).
     """
     # Grid origin and pixel size.
@@ -425,9 +427,9 @@ def map_to_pixel(xy, transform):
 
 
 def fill_polygon(rings, shape):
-    """Fill one polygon at pixel centres (vectorized even-odd scan line).
+    """Fill one polygon at pixel centers (vectorized even-odd scan line).
 
-    Every edge is intersected with all the pixel-centre rows it spans at
+    Every edge is intersected with all the pixel-center rows it spans at
     once; crossings are sorted by row and column and paired into inside
     spans, which are painted with a running sum. The cost grows with the
     number of edge / row crossings, not with vertices x rows, so coastline
@@ -447,7 +449,7 @@ def fill_polygon(rings, shape):
     row0 : int
         First grid row of ``mask``.
     mask : numpy.ndarray of bool, shape (n, cols)
-        Pixels of rows ``row0 : row0 + n`` whose centres are inside.
+        Pixels of rows ``row0 : row0 + n`` whose centers are inside.
     """
     h, w = shape
     # Every edge as (x0, y0, x1, y1): each vertex paired with the next one
@@ -461,8 +463,8 @@ def fill_polygon(rings, shape):
     # Row extent of each edge.
     ylo = np.minimum(e[:, 1], e[:, 3])
     yhi = np.maximum(e[:, 1], e[:, 3])
-    # First row whose centre (r + 0.5) is >= ylo, and last row whose
-    # centre is < yhi (half-open, so shared vertices count once).
+    # First row whose center (r + 0.5) is >= ylo, and last row whose
+    # center is < yhi (half-open, so shared vertices count once).
     first = np.maximum(np.ceil(ylo - 0.5), 0).astype(np.int64)
     last = np.minimum(np.ceil(yhi - 0.5) - 1, h - 1).astype(np.int64)
     # Number of rows each edge crosses.
@@ -482,10 +484,10 @@ def fill_polygon(rings, shape):
     # Even-odd rule: every row has an even number of crossings; pairs
     # (1st, 2nd), (3rd, 4th), ... delimit inside spans.
     r_a, a, b = rows[0::2], xs[0::2], xs[1::2]
-    # First pixel centre >= a, and first pixel centre >= b (exclusive).
+    # First pixel center >= a, and first pixel center >= b (exclusive).
     c0 = np.clip(np.ceil(a - 0.5), 0, w).astype(np.int64)
     c1 = np.clip(np.ceil(b - 0.5), 0, w).astype(np.int64)
-    # Drop spans that contain no pixel centre.
+    # Drop spans that contain no pixel center.
     keep = c1 > c0
     r_a, c0, c1 = r_a[keep], c0[keep], c1[keep]
     if r_a.size == 0:
@@ -525,12 +527,12 @@ def _filled_pixels(rings, shape):
 
 
 def burn_polygons(features, transform, shape, out=None):
-    """Fill polygons (in grid coordinates) at pixel centres.
+    """Fill polygons (in grid coordinates) at pixel centers.
 
     Parameters
     ----------
     features : list of list of numpy.ndarray
-        Polygons as lists of rings in grid-CRS coordinates (metres).
+        Polygons as lists of rings in grid-CRS coordinates (meters).
     transform : tuple of float
         North-up GDAL geotransform of the grid.
     shape : tuple of int
@@ -547,7 +549,7 @@ def burn_polygons(features, transform, shape, out=None):
     # Start from an empty mask unless one is given.
     out = np.zeros(shape, bool) if out is None else out
     # One polygon at a time, so overlapping polygons add up instead of
-    # cancelling under the even-odd rule.
+    # canceling under the even-odd rule.
     for rings in features:
         pixel_rings = [map_to_pixel(np.asarray(r, np.float64), transform)
                        for r in rings]
@@ -560,8 +562,8 @@ def burn_lines(features, transform, shape, out=None):
     """Mark the pixels touched by polylines (in grid coordinates).
 
     Each segment is sampled every half pixel, so the burned line is
-    4-connected and cannot be crossed by a 4-connected region labelling
-    (see :func:`capella_flood.water.water_from_vectors`).
+    4-connected and cannot be crossed by a 4-connected region labeling
+    (see :func:`capella_flood.core.permanent_water.water_from_vectors`).
 
     Parameters
     ----------
@@ -639,12 +641,12 @@ def _pixels_containing_points(points, shape):
 
 
 def _disc_pixels(point, radius_px, shape):
-    """Return pixels whose centres lie within a radius of a point.
+    """Return pixels whose centers lie within a radius of a point.
 
     Parameters
     ----------
     point : sequence of float
-        ``(col, row)`` centre in fractional pixel coordinates.
+        ``(col, row)`` center in fractional pixel coordinates.
     radius_px : float
         Radius in pixels.
     shape : tuple of int
@@ -664,11 +666,11 @@ def _disc_pixels(point, radius_px, shape):
     r1 = min(shape[0], math.ceil(cy + radius_px) + 1)
     c0 = max(0, math.floor(cx - radius_px))
     c1 = min(shape[1], math.ceil(cx + radius_px) + 1)
-    # Candidate pixels and whether their centres lie within the radius.
+    # Candidate pixels and whether their centers lie within the radius.
     rr, cc = np.mgrid[r0:r1, c0:c1]
     inside = (cc + 0.5 - cx) ** 2 + (rr + 0.5 - cy) ** 2 <= radius_px ** 2
     rows, cols = rr[inside], cc[inside]
-    # A tiny radius catches no centre: keep the containing pixel.
+    # A tiny radius catches no center: keep the containing pixel.
     if rows.size == 0:
         return _pixels_containing_points(np.array([point]), shape)
     return rows, cols
@@ -700,7 +702,7 @@ def rasterize_layer(layer, transform, shape, grid_epsg, point_buffer_m=10.0):
     info : dict
         ``n_features``, ``n_outside`` (features with no pixel on the grid)
         and ``n_tiny`` (polygons burned at their vertices because they
-        contain no pixel centre).
+        contain no pixel center).
 
     Raises
     ------
@@ -729,7 +731,7 @@ def rasterize_layer(layer, transform, shape, grid_epsg, point_buffer_m=10.0):
             if not rings:
                 n_outside += 1
                 continue
-            # Pixel centres inside the polygon.
+            # Pixel centers inside the polygon.
             rows, cols = _filled_pixels(rings, shape)
             # Narrower than a pixel: keep the pixels under its vertices.
             if rows.size == 0:
@@ -778,7 +780,7 @@ def epsg_of_grid(crs):
         If the CRS has no EPSG code.
     """
     # Declared EPSG code, if any.
-    epsg = raster.epsg_from_crs(crs)
+    epsg = geotiff_io.epsg_from_crs(crs)
     if epsg is None:
         raise ValueError("the flood maps have no EPSG code; cannot place "
                          "the shapefiles on them")

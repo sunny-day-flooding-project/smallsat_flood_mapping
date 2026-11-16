@@ -5,7 +5,7 @@ The package is used in three stages, each a command-line program::
     1. map      python -m capella_flood.workflow config.yaml
     2. score    python -m capella_flood.overlap results/event1 \
                     --shapefiles road.shp yard.shp
-    3. analyse  python -m capella_flood.sensitivity results/event1/overlap
+    3. analyze  python -m capella_flood.sensitivity results/event1/overlap
                 python -m capella_flood.consensus   results/event1/overlap
                 python -m capella_flood.diagnostics results/event1/overlap
                 python -m capella_flood.landcover   results/event1/overlap \
