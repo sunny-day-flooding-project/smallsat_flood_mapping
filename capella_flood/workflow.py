@@ -1,150 +1,240 @@
-"""YAML-driven NDFI flood mapping with parameter sweeps.
+"""YAML-driven NDFI flood mapping with parameter sweeps (stage 1).
+
+Where this fits
+---------------
+This is the first command you run. It turns a pre-flood and a post-flood
+Capella scan into flood maps, one per parameter combination of the sweep.
+The later stages (:mod:`~capella_flood.overlap`, then
+:mod:`~capella_flood.sensitivity`, :mod:`~capella_flood.consensus`,
+:mod:`~capella_flood.diagnostics` and :mod:`~capella_flood.landcover`)
+all read the folder this command writes.
+
+Run ``python -m capella_flood.workflow config.yaml``; write a commented
+template with ``python -m capella_flood.workflow --example config.yaml``.
 
 Pipeline (module in brackets)::
 
     Capella GEO DN --calibrate--> sigma0 per scan            [raster]
       -> common grid, block averaging (multilooking)         [grid]
       -> mean(pre) / min(post) composites                    [ndfi]
-      -> permanent water (vector) and slope                  [water, ancillary]
+      -> permanent water (vector) and slope                  [water,
+                                                              ancillary]
       -> remove the post - pre offset over stable land -> NDFI   [ndfi]
       -> sweep: focal radius x slope x water buffer x k x min area
-           focal mean -> min-max -> mean - k std -> masks -> MMU   [ndfi]
+           focal mean -> min-max -> mean - k std -> masks -> MMU  [ndfi]
       -> optional agreement with a reference flood map      [evaluate]
-
-Run ``python -m capella_flood.workflow config.yaml``; write a commented
-template with ``python -m capella_flood.workflow --example config.yaml``.
 
 Sweeps
 ------
 Every entry under ``sweep:`` accepts a single value, a list, or a range
 ``{start, stop, step}`` (inclusive). All combinations are evaluated. The
-loops are nested so expensive work is done as rarely as possible: the NDFI
-is smoothed once per radius, regions are labelled once per (radius, slope,
-water buffer, k), and each minimum area is then a cheap size filter.
+loops are nested so expensive work is done as rarely as possible: the
+NDFI is smoothed once per radius, regions are labelled once per (radius,
+slope, water buffer, k), and each minimum area is then a cheap size
+filter.
 """
 
-from __future__ import annotations  # postpone annotation evaluation
+# Postpone evaluation of type annotations.
+from __future__ import annotations
 
-import argparse  # command-line interface
-import copy  # deep-copy default configuration
-import csv  # sweep table
-import itertools  # parameter combinations
-import json  # summary output
-import logging  # progress messages
-import time  # run timing
-from pathlib import Path  # filesystem paths
+# Command-line interface.
+import argparse
+# Deep-copy the default configuration before merging.
+import copy
+# Write the sweep table.
+import csv
+# Parameter combinations.
+import itertools
+# Summary and grid files.
+import json
+# Progress messages.
+import logging
+# Run and step timing.
+import time
+# Filesystem paths.
+from pathlib import Path
 
-import numpy as np  # array maths
-import yaml  # configuration files
+# Array maths.
+import numpy as np
+# Configuration files.
+import yaml
 
-from . import ancillary, evaluate, grid, ndfi, raster, water  # pipeline modules
-from .raster import Raster  # raster container
+# Package version (logged at the start of every run).
+from . import __version__
+# The pipeline modules.
+from . import ancillary, evaluate, grid, ndfi, raster, water
+from .raster import Raster
 
-LOG = logging.getLogger("capella_flood.workflow")  # explicit: __name__ is "__main__" under python -m
-PACKAGE_LOGGER = logging.getLogger("capella_flood")  # parent of every module logger
-LOG_FORMAT = "%(asctime)s | %(levelname)-7s | %(name)-24s | %(message)s"  # one consistent line format
-LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"  # timestamp format
-N_STEPS = 8  # numbered workflow steps (see run_workflow)
+# Explicit logger name: __name__ is "__main__" under "python -m".
+LOG = logging.getLogger("capella_flood.workflow")
+# Parent of every module logger in the package.
+PACKAGE_LOGGER = logging.getLogger("capella_flood")
+# One consistent line format: timestamp | level | module | message.
+LOG_FORMAT = "%(asctime)s | %(levelname)-7s | %(name)-24s | %(message)s"
+LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
+# Number of logged workflow steps (see _run_pipeline).
+N_STEPS = 8
 
-SWEEP_KEYS = ("focal_radius_m", "max_slope_deg", "water_buffer_m", "k", "min_area_m2")  # loop order (outer -> inner)
+# Sweep parameters in loop order (outermost first).
+SWEEP_KEYS = ("focal_radius_m", "max_slope_deg", "water_buffer_m", "k",
+              "min_area_m2")
 
+# Every configuration option with its default. A user's YAML file only
+# needs the options it changes (see load_config).
 DEFAULT_CONFIG = {
-    "pre_flood": [],  # one or two reference GeoTIFFs
-    "post_flood": [],  # the flood GeoTIFF(s)
-    "output_dir": "flood_output",  # where results are written
-    "input_scale": "auto",  # auto | capella_dn | amplitude | intensity | db
-    "scale_factors": {},  # file name -> Capella scale factor override
-    "nodata": None,  # extra nodata value for the SAR inputs
-    "resolution_m": None,  # analysis grid spacing; None = coarsest input
+    # One or two reference GeoTIFFs.
+    "pre_flood": [],
+    # The flood GeoTIFF(s).
+    "post_flood": [],
+    # Where results are written.
+    "output_dir": "flood_output",
+    # auto | capella_dn | amplitude | intensity | db
+    "input_scale": "auto",
+    # File name -> Capella scale factor override.
+    "scale_factors": {},
+    # Extra nodata value for the SAR inputs.
+    "nodata": None,
+    # Analysis grid spacing (m); None = coarsest input.
+    "resolution_m": None,
     "ndfi": {
-        "mode": "db_abs",  # db_abs (GEE code) | linear
-        "normalize_percentiles": None,  # e.g. [0.5, 99.5] for robust rescaling
+        # db_abs (GEE code) | linear (Cian et al. 2018).
+        "mode": "db_abs",
+        # e.g. [0.5, 99.5] for robust rescaling.
+        "normalize_percentiles": None,
     },
-    "normalization": {  # relative radiometric normalization of the flood composite
-        "enabled": True,  # remove the scene-wide post - pre offset over stable land
-        "method": "mode",  # mode (peak of the difference histogram) | median
-        "exclude_water": True,  # leave permanent water out of the estimate
-        "max_offset_db": 15.0,  # larger estimates are reported but not applied
+    # Relative radiometric normalization of the flood composite.
+    "normalization": {
+        # Remove the scene-wide post - pre offset over stable land.
+        "enabled": True,
+        # mode (peak of the difference histogram) | median.
+        "method": "mode",
+        # Leave permanent water out of the estimate.
+        "exclude_water": True,
+        # Larger estimates are reported but not applied.
+        "max_offset_db": 15.0,
     },
-    "sweep": {  # value, list or {start, stop, step}
-        "focal_radius_m": 50.0,  # GEE focal_mean radius (0 = no smoothing)
-        "k": 1.5,  # equation (4) coefficient (paper default 1.5)
-        "min_area_m2": 2500.0,  # minimum flood region (25 Sentinel-1 pixels)
-        "max_slope_deg": 5.0,  # steeper terrain is masked
-        "water_buffer_m": 0.0,  # grow (+) or shrink (-) the permanent-water mask by this distance
+    # Each entry: value, list or {start, stop, step}.
+    "sweep": {
+        # GEE focal_mean radius (0 = no smoothing).
+        "focal_radius_m": 50.0,
+        # Equation (4) coefficient (paper default 1.5).
+        "k": 1.5,
+        # Minimum flood region (25 Sentinel-1 pixels).
+        "min_area_m2": 2500.0,
+        # Steeper terrain is masked.
+        "max_slope_deg": 5.0,
+        # Grow (+) or shrink (-) the permanent-water mask by this
+        # distance.
+        "water_buffer_m": 0.0,
     },
-    "connectivity": 8,  # region connectivity (GEE connectedPixelCount: 8)
+    # Region connectivity (GEE connectedPixelCount: 8).
+    "connectivity": 8,
     "ancillary": {
-        "cache_dir": "~/.cache/capella_flood",  # downloaded tiles
-        "water": {"source": "nhd",  # nhd (USGS NHDPlus HR, US) | vector | file | none
-                  "path": None,  # vector: shapefile(s); file: raster(s)
-                  "invert": False,  # vector polygons are land (e.g. GSHHG): water is outside them
-                  "seeds": None,  # vector polylines (coastline): [[lon, lat], ...] points in water
-                  "epsg": None,  # vector: CRS override when a .prj is missing
-                  "classes": None,  # file: raster values meaning water (default: any non-zero)
-                  "extra": [],  # more water sources added to the mask, e.g. [{source: file, path: <C-CAP water>}]
-                  "nhd": {"url": None,  # NHDPlus HR MapServer override
-                          "area_ftypes": list(water.NHD_AREA_FTYPES),  # SeaOcean, BayInlet, StreamRiver, CanalDitch
-                          "waterbody_ftypes": list(water.NHD_WATERBODY_FTYPES)}},  # LakePond, Reservoir, Estuary
-        "dem": {"source": "usgs_3dep", "path": None, "url_template": None,  # usgs_3dep | copernicus_glo30 | file | none
-                "resolution_m": None, "mask_missing": False},  # DEM spacing; mask pixels without DEM
+        # Downloaded tiles and service responses.
+        "cache_dir": "~/.cache/capella_flood",
+        "water": {
+            # nhd (USGS NHDPlus HR, US) | vector | file | none.
+            "source": "nhd",
+            # vector: shapefile(s); file: raster(s).
+            "path": None,
+            # vector polygons are land (e.g. GSHHG): water is outside.
+            "invert": False,
+            # vector polylines (coastline): [[lon, lat], ...] in water.
+            "seeds": None,
+            # vector: CRS override when a .prj is missing.
+            "epsg": None,
+            # file: raster values meaning water (default: any non-zero).
+            "classes": None,
+            # More water sources added to the mask, e.g.
+            # [{source: file, path: <C-CAP water>}].
+            "extra": [],
+            "nhd": {
+                # NHDPlus HR MapServer override.
+                "url": None,
+                # SeaOcean, BayInlet, StreamRiver, CanalDitch.
+                "area_ftypes": list(water.NHD_AREA_FTYPES),
+                # LakePond, Reservoir, Estuary.
+                "waterbody_ftypes": list(water.NHD_WATERBODY_FTYPES),
+            },
+        },
+        "dem": {
+            # usgs_3dep | copernicus_glo30 | file | none.
+            "source": "usgs_3dep",
+            "path": None,
+            "url_template": None,
+            # DEM spacing (file source).
+            "resolution_m": None,
+            # Mask pixels without DEM data (GEE behaviour).
+            "mask_missing": False,
+        },
     },
     "reference": {
-        "mask": None,  # binary flood raster (1 = flood)
-        "mndwi": None,  # or an MNDWI raster
-        "mndwi_threshold": 0.4,  # MNDWI water threshold
-        "cloud_mask": None,  # binary cloud raster (1 = cloud)
-        "min_area_m2": 2500.0,  # minimum region in the MNDWI reference
+        # Binary flood raster (1 = flood).
+        "mask": None,
+        # Or an MNDWI raster.
+        "mndwi": None,
+        # MNDWI water threshold.
+        "mndwi_threshold": 0.4,
+        # Binary cloud raster (1 = cloud).
+        "cloud_mask": None,
+        # Minimum region in the MNDWI reference.
+        "min_area_m2": 2500.0,
     },
     "outputs": {
-        "write_maps": "best",  # best | all | none
-        "select_by": "ToAgr",  # metric that defines "best" (needs a reference)
-        "frequency_map": True,  # share of combinations flagging each pixel
-        "write_intermediates": True,  # aligned scans, composites, NDFI, ancillary layers
+        # best | all | none.
+        "write_maps": "best",
+        # Metric that defines "best" (needs a reference).
+        "select_by": "ToAgr",
+        # Share of combinations flagging each pixel.
+        "frequency_map": True,
+        # Aligned scans, composites, NDFI, ancillary layers.
+        "write_intermediates": True,
     },
-    "max_incidence_difference_deg": 5.0,  # geometry compatibility warning level
+    # Geometry compatibility warning level (degrees).
+    "max_incidence_difference_deg": 5.0,
 }
 
+# Commented template written by "--example".
 EXAMPLE_CONFIG = """\
-# Capella NDFI flood mapping (Hamidi et al. 2023 workflow) - example configuration
+# Capella NDFI flood mapping (Hamidi et al. 2023 workflow) - example
 pre_flood:                      # one or two non-flooded reference scans
   - data/CAPELLA_pre.tif
 post_flood:                     # the flood scan
   - data/CAPELLA_post.tif
 output_dir: results/event1
-input_scale: auto               # auto | capella_dn | amplitude | intensity | db
-scale_factors: {}               # e.g. {CAPELLA_post.tif: 0.000123} if metadata is missing
-resolution_m: 2.0               # analysis grid; averaging to coarser pixels reduces speckle
+input_scale: auto               # auto|capella_dn|amplitude|intensity|db
+scale_factors: {}               # e.g. {CAPELLA_post.tif: 0.000123}
+resolution_m: 2.0               # analysis grid; coarser pixels average speckle
 
 ndfi:
-  mode: db_abs                  # db_abs = GEE code; linear = Cian et al. (2018) form
+  mode: db_abs                  # db_abs = GEE code; linear = Cian et al. 2018
 
-normalization:                  # remove the scene-wide brightness offset between the scans
+normalization:                  # remove the scene-wide offset between scans
   enabled: true
   method: mode                  # mode (robust to large floods) | median
 
-sweep:                          # single value, list, or {start, stop, step} (inclusive)
+sweep:                          # single value, list, or {start, stop, step}
   focal_radius_m: [25, 50, 75]  # NDFI focal-mean radius (0 = none)
   k: {start: 0.5, stop: 2.0, step: 0.1}
   min_area_m2: [500, 1000, 2500]
   max_slope_deg: 5
-  water_buffer_m: 0             # grow (+) / shrink (-) the permanent-water mask, metres
+  water_buffer_m: 0             # grow (+) / shrink (-) the water mask, metres
 
 ancillary:
   cache_dir: ~/.cache/capella_flood
   water:
-    source: nhd                 # nhd (USGS NHDPlus HR, US) | vector | file | none
-    # extra:                    # more water added to the mask, e.g. NOAA C-CAP 1 m water tiles (1 = water):
+    source: nhd                 # nhd (USGS NHDPlus HR) | vector | file | none
+    # extra:                    # more water, e.g. NOAA C-CAP 1 m tiles:
     #   - {source: file, path: data/2021_ccap_v2_water_nc_J1488422}
     # source: vector            # your own shapefile(s):
     # path: data/water.shp      #   polygons = water
-    # invert: true              #   ...or polygons = land, water outside (e.g. GSHHG)
-    # seeds: [[-76.40, 34.86]]  #   coastline polylines: [lon, lat] points in water
-  dem: {source: usgs_3dep}      # usgs_3dep (US) | copernicus_glo30 (global) | file (path:) | none
+    # invert: true              #   ...or polygons = land (e.g. GSHHG)
+    # seeds: [[-76.40, 34.86]]  #   coastline lines: [lon, lat] in water
+  dem: {source: usgs_3dep}      # usgs_3dep | copernicus_glo30 | file | none
 
-reference:                      # optional; enables agreement metrics and "best" selection
+reference:                      # optional; enables agreement metrics
   mask: null                    # binary flood raster, 1 = flood
-  mndwi: null                   # or an MNDWI raster (water if > mndwi_threshold)
+  mndwi: null                   # or an MNDWI raster (water if > threshold)
   cloud_mask: null
 
 outputs:
@@ -156,65 +246,168 @@ outputs:
 # --------------------------------------------------------------------------
 # Logging
 # --------------------------------------------------------------------------
-def _formatter():
-    """Formatter shared by the console and the run log."""
-    return logging.Formatter(LOG_FORMAT, LOG_DATEFMT)  # timestamp | level | module | message
+def log_formatter():
+    """Return the formatter shared by the console and the log files.
+
+    Returns
+    -------
+    logging.Formatter
+        ``timestamp | level | module | message`` format.
+    """
+    return logging.Formatter(LOG_FORMAT, LOG_DATEFMT)
 
 
 def configure_console_logging(verbose=False):
-    """Send package log messages to the console (used by the command line).
+    """Send package log messages to the console (used by the CLIs).
 
     Parameters
     ----------
     verbose : bool, default False
         Include DEBUG messages.
     """
-    PACKAGE_LOGGER.setLevel(logging.DEBUG if verbose else logging.INFO)  # package verbosity
-    if not any(getattr(h, "_capella_console", False) for h in PACKAGE_LOGGER.handlers):  # add only once
-        handler = logging.StreamHandler()  # stderr
-        handler.setFormatter(_formatter())  # consistent format
-        handler._capella_console = True  # mark as ours
+    # Package verbosity.
+    PACKAGE_LOGGER.setLevel(logging.DEBUG if verbose else logging.INFO)
+    # Add the console handler only once, even if called repeatedly.
+    already = any(getattr(h, "_capella_console", False)
+                  for h in PACKAGE_LOGGER.handlers)
+    if not already:
+        # StreamHandler writes to stderr.
+        handler = logging.StreamHandler()
+        handler.setFormatter(log_formatter())
+        # Mark it as ours so it is recognized next time.
+        handler._capella_console = True
         PACKAGE_LOGGER.addHandler(handler)
 
 
-def _attach_run_log(out_dir):
-    """Write every package message of this run to ``<out_dir>/run.log``; returns the handler."""
-    if PACKAGE_LOGGER.level == logging.NOTSET:  # library use without console set-up
-        PACKAGE_LOGGER.setLevel(logging.INFO)  # still record INFO messages in the file
-    handler = logging.FileHandler(Path(out_dir) / "run.log", mode="w", encoding="utf-8")  # fresh log per run
-    handler.setFormatter(_formatter())  # same format as the console
-    PACKAGE_LOGGER.addHandler(handler)  # attach to the package logger
+def attach_log_file(path):
+    """Copy every package log message to a file until detached.
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        Log file (overwritten).
+
+    Returns
+    -------
+    logging.FileHandler
+        Pass it to :func:`detach_log_file` when the run is over.
+    """
+    # Library use without console set-up: still record INFO messages.
+    if PACKAGE_LOGGER.level == logging.NOTSET:
+        PACKAGE_LOGGER.setLevel(logging.INFO)
+    # Fresh log per run, same format as the console.
+    handler = logging.FileHandler(path, mode="w", encoding="utf-8")
+    handler.setFormatter(log_formatter())
+    PACKAGE_LOGGER.addHandler(handler)
     return handler
 
 
-def _duration(seconds):
-    """Human-readable duration, e.g. ``"2 min 05 s"``."""
-    m, s = divmod(int(round(seconds)), 60)  # minutes and seconds
+def detach_log_file(handler):
+    """Stop writing to a log file attached with :func:`attach_log_file`.
+
+    Parameters
+    ----------
+    handler : logging.FileHandler
+        Handler returned by :func:`attach_log_file`.
+    """
+    # Do not leak handlers across runs.
+    PACKAGE_LOGGER.removeHandler(handler)
+    handler.close()
+
+
+def format_duration(seconds):
+    """Format a duration for log messages.
+
+    Parameters
+    ----------
+    seconds : float
+        Duration in seconds.
+
+    Returns
+    -------
+    str
+        Text such as ``"2 min 05 s"`` or ``"4.2 s"``.
+    """
+    # Whole minutes and remaining seconds.
+    m, s = divmod(int(round(seconds)), 60)
     return f"{m} min {s:02d} s" if m else f"{seconds:.1f} s"
 
 
-class _Step:
-    """Log the start, duration and failure of one numbered workflow step."""
+class _LoggedStep:
+    """Context manager that logs the start, duration and failure of a step.
+
+    Parameters
+    ----------
+    index : int
+        Step number (1 to :data:`N_STEPS`).
+    title : str
+        Description shown in the log.
+    """
 
     def __init__(self, index, title):
-        self.index, self.title = index, title  # step number and description
+        """Store the step number and title.
+
+        Parameters
+        ----------
+        index : int
+            Step number.
+        title : str
+            Description shown in the log.
+        """
+        self.index, self.title = index, title
 
     def __enter__(self):
-        LOG.info("[%d/%d] %s", self.index, N_STEPS, self.title)  # step start
-        self.t0 = time.time()  # step timer
+        """Log the step start and start its timer.
+
+        Returns
+        -------
+        _LoggedStep
+            This step.
+        """
+        LOG.info("[%d/%d] %s", self.index, N_STEPS, self.title)
+        self.t0 = time.time()
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        took = _duration(time.time() - self.t0)  # elapsed time
-        if exc_type is None:  # step succeeded
+        """Log the step result and duration.
+
+        Parameters
+        ----------
+        exc_type : type or None
+            Exception type if the step failed.
+        exc : BaseException or None
+            The exception.
+        tb : traceback or None
+            Its traceback.
+
+        Returns
+        -------
+        bool
+            Always False, so exceptions propagate.
+        """
+        took = format_duration(time.time() - self.t0)
+        if exc_type is None:
             LOG.info("[%d/%d] done in %s", self.index, N_STEPS, took)
-        else:  # step failed: record why before the exception propagates
-            LOG.error("[%d/%d] %s failed after %s: %s", self.index, N_STEPS, self.title, took, exc)
-        return False  # never swallow exceptions
+        else:
+            # Record why the step failed before the exception propagates.
+            LOG.error("[%d/%d] %s failed after %s: %s", self.index,
+                      N_STEPS, self.title, took, exc)
+        return False
 
 
-def _pct(mask):
-    """Percentage of True pixels in a boolean array."""
+def _percent_true(mask):
+    """Return the percentage of True pixels in a boolean array.
+
+    Parameters
+    ----------
+    mask : numpy.ndarray of bool
+        Any boolean array.
+
+    Returns
+    -------
+    float
+        Percentage in ``[0, 100]``.
+    """
     return 100.0 * np.count_nonzero(mask) / max(np.size(mask), 1)
 
 
@@ -222,63 +415,129 @@ def _pct(mask):
 # Configuration
 # --------------------------------------------------------------------------
 def _deep_merge(base, override):
-    """Recursively merge ``override`` into a copy of ``base``."""
-    out = copy.deepcopy(base)  # never modify the defaults
-    for key, value in (override or {}).items():  # each user setting
-        if isinstance(value, dict) and isinstance(out.get(key), dict):  # nested section
+    """Recursively merge ``override`` into a copy of ``base``.
+
+    Parameters
+    ----------
+    base : dict
+        Defaults (not modified).
+    override : dict or None
+        User settings.
+
+    Returns
+    -------
+    dict
+        Merged configuration.
+    """
+    # Never modify the defaults.
+    out = copy.deepcopy(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            # Nested section: merge key by key.
             out[key] = _deep_merge(out[key], value)
-        else:  # plain value replaces the default
+        else:
+            # A plain value replaces the default.
             out[key] = value
     return out
 
 
 def _as_list(value):
-    """Wrap a single path in a list."""
-    if value is None:  # nothing given
+    """Wrap a single path in a list.
+
+    Parameters
+    ----------
+    value : str, pathlib.Path, list or None
+        One path, several paths or nothing.
+
+    Returns
+    -------
+    list
+        Empty for None, ``[value]`` for a single path, else
+        ``list(value)``.
+    """
+    if value is None:
         return []
-    return [value] if isinstance(value, (str, Path)) else list(value)  # normalize
+    return [value] if isinstance(value, (str, Path)) else list(value)
 
 
 def load_config(path_or_dict):
-    """Load a YAML file (or dict) and fill in defaults.
+    """Load a YAML file (or dict) and fill in the defaults.
 
     Relative paths are resolved against the YAML file's folder.
+
+    Parameters
+    ----------
+    path_or_dict : str, pathlib.Path or dict
+        YAML file, or an already parsed configuration.
 
     Returns
     -------
     dict
-        Complete configuration.
+        Complete configuration (see :data:`DEFAULT_CONFIG`).
     """
-    if isinstance(path_or_dict, dict):  # already parsed
+    # Already parsed: only merge with the defaults.
+    if isinstance(path_or_dict, dict):
         return _deep_merge(DEFAULT_CONFIG, path_or_dict)
-    path = Path(path_or_dict)  # YAML location
-    cfg = _deep_merge(DEFAULT_CONFIG, yaml.safe_load(path.read_text()) or {})  # merged settings
-    base = path.parent  # folder for relative paths
+    path = Path(path_or_dict)
+    cfg = _deep_merge(DEFAULT_CONFIG,
+                      yaml.safe_load(path.read_text()) or {})
+    # Folder against which relative paths are resolved.
+    base = path.parent
 
-    def fix(p):
-        """Resolve one path relative to the YAML folder."""
-        if p is None:  # optional path not given
+    def resolve(p):
+        """Resolve one path relative to the YAML folder.
+
+        Parameters
+        ----------
+        p : str or None
+            Path as written in the YAML file.
+
+        Returns
+        -------
+        str or None
+            Absolute (or YAML-relative) path; None stays None.
+        """
+        if p is None:
             return None
-        p = Path(p).expanduser()  # expand ~
+        # Expand "~", then anchor relative paths at the YAML folder.
+        p = Path(p).expanduser()
         return str(p if p.is_absolute() else base / p)
 
-    cfg["pre_flood"] = [fix(p) for p in _as_list(cfg["pre_flood"])]  # reference scans
-    cfg["post_flood"] = [fix(p) for p in _as_list(cfg["post_flood"])]  # flood scans
-    cfg["output_dir"] = fix(cfg["output_dir"])  # output folder
-    cfg["ancillary"]["cache_dir"] = fix(cfg["ancillary"]["cache_dir"])  # tile cache
-    for key in ("water", "dem"):  # local ancillary files
-        p = cfg["ancillary"][key].get("path")
-        cfg["ancillary"][key]["path"] = [fix(x) for x in p] if isinstance(p, list) else fix(p)
-    for extra in cfg["ancillary"]["water"].get("extra") or []:  # additional water sources
-        p = extra.get("path")
-        extra["path"] = [fix(x) for x in p] if isinstance(p, list) else fix(p)
-    for key in ("mask", "mndwi", "cloud_mask"):  # reference rasters
-        cfg["reference"][key] = fix(cfg["reference"][key])
+    def resolve_one_or_many(p):
+        """Resolve a path or a list of paths.
+
+        Parameters
+        ----------
+        p : str, list or None
+            One path or several.
+
+        Returns
+        -------
+        str, list or None
+            Resolved path(s).
+        """
+        return [resolve(x) for x in p] if isinstance(p, list) else resolve(p)
+
+    # Scans, output folder and download cache.
+    cfg["pre_flood"] = [resolve(p) for p in _as_list(cfg["pre_flood"])]
+    cfg["post_flood"] = [resolve(p) for p in _as_list(cfg["post_flood"])]
+    cfg["output_dir"] = resolve(cfg["output_dir"])
+    cfg["ancillary"]["cache_dir"] = resolve(cfg["ancillary"]["cache_dir"])
+    # Local ancillary files.
+    for key in ("water", "dem"):
+        cfg["ancillary"][key]["path"] = resolve_one_or_many(
+            cfg["ancillary"][key].get("path"))
+    # Additional water sources.
+    for extra in cfg["ancillary"]["water"].get("extra") or []:
+        extra["path"] = resolve_one_or_many(extra.get("path"))
+    # Reference rasters.
+    for key in ("mask", "mndwi", "cloud_mask"):
+        cfg["reference"][key] = resolve(cfg["reference"][key])
     return cfg
 
 
-def parse_values(spec):
-    """Expand a sweep entry into a sorted list of values.
+def expand_sweep_spec(spec):
+    """Expand one sweep entry into a sorted list of values.
 
     Parameters
     ----------
@@ -290,54 +549,104 @@ def parse_values(spec):
     -------
     list of float
         Unique values in ascending order.
+
+    Raises
+    ------
+    ValueError
+        If a range has a non-positive step or ``stop < start``.
     """
-    if isinstance(spec, dict):  # inclusive range
-        start, stop, step = float(spec["start"]), float(spec["stop"]), float(spec["step"])  # range bounds
-        if step <= 0 or stop < start:  # invalid range
+    if isinstance(spec, dict):
+        # Inclusive range.
+        start = float(spec["start"])
+        stop = float(spec["stop"])
+        step = float(spec["step"])
+        if step <= 0 or stop < start:
             raise ValueError(f"invalid range {spec}")
-        n = int(round((stop - start) / step))  # number of steps
-        values = [round(start + i * step, 10) for i in range(n + 1)]  # rounded grid
-    elif isinstance(spec, (list, tuple)):  # explicit values
+        # Count the steps, then build values from the start (rounded to
+        # avoid 0.30000000000000004-style drift).
+        n = int(round((stop - start) / step))
+        values = [round(start + i * step, 10) for i in range(n + 1)]
+    elif isinstance(spec, (list, tuple)):
+        # Explicit values.
         values = [float(v) for v in spec]
-    else:  # single value
+    else:
+        # A single value.
         values = [float(spec)]
-    return sorted(set(values))  # unique, ascending
+    # Unique, ascending.
+    return sorted(set(values))
 
 
-def sweep_values(cfg):
-    """Value lists of all sweep parameters, in loop order."""
-    unknown = set(cfg["sweep"]) - set(SWEEP_KEYS)  # e.g. options of earlier versions
+def expand_sweep(cfg):
+    """Expand every sweep entry of a configuration.
+
+    Parameters
+    ----------
+    cfg : dict
+        Complete configuration.
+
+    Returns
+    -------
+    dict
+        Parameter name -> list of values, in :data:`SWEEP_KEYS` order.
+
+    Raises
+    ------
+    ValueError
+        If the sweep holds unknown (or removed) parameters.
+    """
+    # Options of earlier versions, or typos.
+    unknown = set(cfg["sweep"]) - set(SWEEP_KEYS)
     if "water_min_months" in unknown:
-        raise ValueError("sweep.water_min_months was removed with the JRC water layer; "
-                         "use sweep.water_buffer_m (metres to grow / shrink the water mask)")
+        raise ValueError(
+            "sweep.water_min_months was removed with the JRC water layer; "
+            "use sweep.water_buffer_m (metres to grow / shrink the water "
+            "mask)")
     if unknown:
-        raise ValueError(f"unknown sweep parameter(s) {sorted(unknown)}; valid: {list(SWEEP_KEYS)}")
-    return {key: parse_values(cfg["sweep"][key]) for key in SWEEP_KEYS}  # expand every entry
+        raise ValueError(f"unknown sweep parameter(s) {sorted(unknown)}; "
+                         f"valid: {list(SWEEP_KEYS)}")
+    return {key: expand_sweep_spec(cfg["sweep"][key]) for key in SWEEP_KEYS}
 
 
 def _check_inputs_exist(cfg):
-    """Fail fast if any configured input file is missing."""
-    paths = _as_list(cfg["pre_flood"]) + _as_list(cfg["post_flood"])  # SAR scans
-    for key in ("water", "dem"):  # local ancillary files
+    """Fail fast if any configured input file is missing.
+
+    Parameters
+    ----------
+    cfg : dict
+        Complete configuration.
+
+    Raises
+    ------
+    FileNotFoundError
+        Listing every missing file at once.
+    """
+    # SAR scans.
+    paths = _as_list(cfg["pre_flood"]) + _as_list(cfg["post_flood"])
+    # Local ancillary files.
+    for key in ("water", "dem"):
         if cfg["ancillary"][key].get("source") in ("file", "vector"):
             paths += _as_list(cfg["ancillary"][key].get("path"))
-    for extra in cfg["ancillary"]["water"].get("extra") or []:  # additional water sources
+    # Additional water sources.
+    for extra in cfg["ancillary"]["water"].get("extra") or []:
         if extra.get("source") in ("file", "vector"):
             paths += _as_list(extra.get("path"))
-    paths += [cfg["reference"][k] for k in ("mask", "mndwi", "cloud_mask")]  # reference rasters
-    missing = [str(p) for p in paths if p and not Path(p).exists()]  # configured but absent
-    if missing:  # report all of them at once
-        raise FileNotFoundError("configured input files not found:\n  " + "\n  ".join(missing))
+    # Reference rasters.
+    paths += [cfg["reference"][k] for k in ("mask", "mndwi", "cloud_mask")]
+    # Configured but absent.
+    missing = [str(p) for p in paths if p and not Path(p).exists()]
+    if missing:
+        raise FileNotFoundError("configured input files not found:\n  "
+                                + "\n  ".join(missing))
 
 
 # --------------------------------------------------------------------------
 # SAR input
 # --------------------------------------------------------------------------
-def open_sar(path, cfg):
+def inspect_sar_scan(path, cfg):
     """Inspect one SAR scan and build its calibration function.
 
-    Only the header (and, for floating-point files, a small sample of rows)
-    is read, so this is cheap even for multi-gigabyte scans.
+    Only the header (and, for floating-point files, a small sample of
+    rows) is read, so this is cheap even for multi-gigabyte scans.
 
     Parameters
     ----------
@@ -354,107 +663,284 @@ def open_sar(path, cfg):
         Input scale, scale factor and acquisition geometry.
     calibrate : callable
         ``calibrate(raw_block)`` -> float32 linear sigma0 with NaN nodata.
+
+    Raises
+    ------
+    ValueError
+        If Capella DNs have no scale factor in metadata or config.
     """
-    header = raster.read_header(path)  # georeferencing without pixels
-    meta = raster.read_capella_metadata(header, path)  # embedded or sidecar metadata
-    scale = cfg["input_scale"]  # representation of the pixel values
-    if scale == "auto":  # infer from dtype, or from a sample of rows for float files
-        if np.issubdtype(header.meta["dtype"], np.integer):  # Capella GEO/GEC DN
+    # Georeferencing without pixels, and the Capella metadata.
+    header = raster.read_raster_header(path)
+    meta = raster.read_capella_metadata(header, path)
+    # Representation of the pixel values.
+    scale = cfg["input_scale"]
+    if scale == "auto":
+        if np.issubdtype(header.meta["dtype"], np.integer):
+            # Integer pixels: Capella GEO/GEC digital numbers.
             scale = "capella_dn"
-        else:  # dB files contain negative values
-            mid = header.shape[0] // 2  # sample around the image centre
-            with raster.RowReader(path) as rd:  # read only the sample
-                sample = rd.read(max(0, mid - 256), min(header.shape[0], mid + 256))
+        else:
+            # Float pixels: read 512 rows around the image centre and
+            # look for negative (dB) values.
+            mid = header.shape[0] // 2
+            with raster.RowBlockReader(path) as reader:
+                sample = reader.read_rows(max(0, mid - 256),
+                                          min(header.shape[0], mid + 256))
             scale = raster.infer_input_scale(sample)
-    sf = cfg["scale_factors"].get(Path(path).name, raster.scale_factor(meta))  # config override first
-    if scale == "capella_dn" and sf is None:  # fail now rather than mid-run
-        raise ValueError(f"{path}: no Capella scale_factor in metadata; set scale_factors in the config")
-    file_nodata = header.nodata  # nodata declared in the file
+    # Scale factor: config override first, then metadata.
+    sf = cfg["scale_factors"].get(Path(path).name,
+                                  raster.get_scale_factor(meta))
+    # Fail now rather than mid-run.
+    if scale == "capella_dn" and sf is None:
+        raise ValueError(f"{path}: no Capella scale_factor in metadata; "
+                         "set scale_factors in the config")
+    # Nodata declared in the file.
+    file_nodata = header.nodata
 
     def calibrate(raw):
-        """Raw pixel block -> float32 sigma0 with NaN nodata."""
-        valid = Raster(raw, header.transform, nodata=file_nodata).valid_mask()  # finite and != file nodata
-        if cfg["nodata"] is not None:  # extra user nodata value
+        """Convert a raw pixel block to float32 sigma0 with NaN nodata.
+
+        Parameters
+        ----------
+        raw : numpy.ndarray
+            Pixel values as stored in the file.
+
+        Returns
+        -------
+        numpy.ndarray of float32
+            Linear sigma0; NaN for nodata.
+        """
+        # Finite and not equal to the file's nodata.
+        valid = Raster(raw, header.transform,
+                       nodata=file_nodata).valid_mask()
+        # Extra user nodata value.
+        if cfg["nodata"] is not None:
             valid &= raw != cfg["nodata"]
-        if scale == "capella_dn" and file_nodata is None:  # Capella fills outside the footprint with 0
+        # Capella fills outside the footprint with 0.
+        if scale == "capella_dn" and file_nodata is None:
             valid &= raw != 0
-        sigma0 = raster.to_sigma0(raw, scale, sf)  # linear intensity (float32)
-        valid &= np.isfinite(sigma0) & (sigma0 > 0)  # dB needs strictly positive power
-        sigma0[~valid] = np.nan  # NaN marks nodata from here on
+        # Linear intensity (float32).
+        sigma0 = raster.convert_to_sigma0(raw, scale, sf)
+        # dB conversion later needs strictly positive power.
+        valid &= np.isfinite(sigma0) & (sigma0 > 0)
+        # NaN marks nodata from here on.
+        sigma0[~valid] = np.nan
         return sigma0
 
-    info = dict(path=str(path), input_scale=scale, scale_factor=sf, native_shape=list(header.shape),
-                native_pixel_size=list(header.res), **raster.acquisition_summary(meta))  # provenance
+    # Provenance recorded in summary.json.
+    info = dict(path=str(path), input_scale=scale, scale_factor=sf,
+                native_shape=list(header.shape),
+                native_pixel_size=list(header.res),
+                **raster.summarize_acquisition(meta))
     return header, info, calibrate
 
 
-def load_sar(path, cfg):
+def load_calibrated_scan(path, cfg):
     """Read one whole SAR scan and calibrate it (small images / tests).
+
+    Parameters
+    ----------
+    path : str
+        GeoTIFF path.
+    cfg : dict
+        Workflow configuration.
 
     Returns
     -------
     raster : Raster
-        float32 sigma0 with NaN nodata.
+        Calibrated float32 sigma0 with NaN nodata.
     info : dict
-        As returned by :func:`open_sar`.
+        As returned by :func:`inspect_sar_scan`.
     """
-    _, info, calibrate = open_sar(path, cfg)  # metadata and calibration
-    src = raster.read_raster(path)  # all pixels
-    return Raster(calibrate(src.data), src.transform, src.crs, float("nan"), src.description,
-                  {"path": str(path)}), info
+    # Metadata and calibration function, then all pixels.
+    _, info, calibrate = inspect_sar_scan(path, cfg)
+    src = raster.read_raster(path)
+    calibrated = Raster(calibrate(src.data), src.transform, src.crs,
+                        float("nan"), src.description, {"path": str(path)})
+    return calibrated, info
 
 
-def _align_scan(path, header, calibrate, transform, shape, crs):
-    """Calibrate and average one scan onto the analysis grid, streaming when possible."""
-    if raster.same_crs(header.crs, crs) and header.is_north_up:  # block-wise path (normal case)
-        with raster.RowReader(path) as rd:  # windowed reader
-            return grid.resample_streaming(header, lambda r0, r1: calibrate(rd.read(r0, r1)),
-                                           transform, shape, "average")  # never holds the full float image
-    LOG.warning("%s uses another CRS; reprojecting in memory (needs ~3x the file size in RAM)", path)
-    full = Raster(calibrate(raster.read_raster(path).data), header.transform, header.crs, float("nan"))  # whole scan
-    return grid.resample(full, transform, shape, crs, "average").data  # rasterio reprojection
+def _average_scan_onto_grid(path, header, calibrate, transform, shape, crs):
+    """Calibrate one scan and average it onto the analysis grid.
+
+    Streams the scan block by block when it is in the grid CRS (the
+    normal case); otherwise reads it whole and reprojects with rasterio.
+
+    Parameters
+    ----------
+    path : str
+        GeoTIFF path.
+    header : Raster
+        Header of the scan.
+    calibrate : callable
+        From :func:`inspect_sar_scan`.
+    transform : tuple of float
+        GDAL geotransform of the analysis grid.
+    shape : tuple of int
+        ``(rows, cols)`` of the analysis grid.
+    crs : object
+        CRS of the analysis grid.
+
+    Returns
+    -------
+    numpy.ndarray of float32
+        Linear sigma0 on the grid, NaN where the scan has no data.
+    """
+    if raster.same_crs(header.crs, crs) and header.is_north_up:
+        # Block-wise: never holds the full float image in memory.
+        with raster.RowBlockReader(path) as reader:
+            def read_calibrated_rows(r0, r1):
+                """Read and calibrate source rows ``r0:r1``.
+
+                Parameters
+                ----------
+                r0, r1 : int
+                    First row and end row (exclusive).
+
+                Returns
+                -------
+                numpy.ndarray of float32
+                    Calibrated sigma0.
+                """
+                return calibrate(reader.read_rows(r0, r1))
+
+            return grid.resample_streaming(header, read_calibrated_rows,
+                                           transform, shape, "average")
+    LOG.warning("%s uses another CRS; reprojecting in memory (needs ~3x "
+                "the file size in RAM)", path)
+    # Whole scan, calibrated, then reprojected by rasterio.
+    full = Raster(calibrate(raster.read_raster(path).data),
+                  header.transform, header.crs, float("nan"))
+    return grid.resample(full, transform, shape, crs, "average").data
 
 
 # --------------------------------------------------------------------------
 # Outputs
 # --------------------------------------------------------------------------
-def _write(out_dir, name, transform, crs, data, dtype=np.float32, nodata=float("nan")):
-    """Write an array on the analysis grid as GeoTIFF and return its path."""
-    path = Path(out_dir) / name  # output path
-    raster.write_raster(path, Raster(np.asarray(data).astype(dtype), transform, crs, nodata), dtype)  # write
-    LOG.debug("wrote %s (%.1f MB)", path.name, path.stat().st_size / 1e6)  # file-level detail
+def _write_grid_raster(out_dir, name, transform, crs, data, dtype=np.float32,
+                       nodata=float("nan")):
+    """Write an array on the analysis grid as GeoTIFF.
+
+    Parameters
+    ----------
+    out_dir : str or pathlib.Path
+        Output folder.
+    name : str
+        File name.
+    transform : tuple of float
+        GDAL geotransform of the analysis grid.
+    crs : object
+        CRS of the analysis grid.
+    data : numpy.ndarray
+        Values to write.
+    dtype : numpy dtype, default float32
+        Output data type.
+    nodata : float, default NaN
+        Nodata value.
+
+    Returns
+    -------
+    str
+        Path of the written file.
+    """
+    path = Path(out_dir) / name
+    raster.write_raster(
+        path, Raster(np.asarray(data).astype(dtype), transform, crs, nodata),
+        dtype)
+    # File-level detail only with -v.
+    LOG.debug("wrote %s (%.1f MB)", path.name, path.stat().st_size / 1e6)
     return str(path)
 
 
-def _tag(params):
-    """Compact file-name tag of one parameter combination."""
-    return (f"r{params['focal_radius_m']:g}_k{params['k']:g}_a{params['min_area_m2']:g}"
-            f"_s{params['max_slope_deg']:g}_w{params['water_buffer_m']:g}")
+def combination_tag(params):
+    """Build the file-name tag of one parameter combination.
+
+    Parameters
+    ----------
+    params : dict
+        Values of every :data:`SWEEP_KEYS` parameter.
+
+    Returns
+    -------
+    str
+        Tag such as ``"r50_k1.5_a2500_s5_w0"`` (radius, k, area, slope,
+        water buffer).
+    """
+    return (f"r{params['focal_radius_m']:g}_k{params['k']:g}"
+            f"_a{params['min_area_m2']:g}_s{params['max_slope_deg']:g}"
+            f"_w{params['water_buffer_m']:g}")
 
 
-def _load_reference(cfg, transform, shape, crs, pixel_size):
-    """Reference flood map and cloud mask on the analysis grid (or None, None)."""
-    ref_cfg = cfg["reference"]  # reference settings
-    on_grid = lambda p, m: grid.warp_to_grid(raster.read_raster(p), transform, shape, crs, m).data  # helper
-    cloud = None  # optional cloud mask
-    if ref_cfg["cloud_mask"]:  # 1 = cloud
-        cloud = np.nan_to_num(on_grid(ref_cfg["cloud_mask"], "nearest").astype(np.float32)) == 1
-    if ref_cfg["mask"]:  # binary reference
-        return np.nan_to_num(on_grid(ref_cfg["mask"], "nearest").astype(np.float32)) == 1, cloud
-    if ref_cfg["mndwi"]:  # optical water from MNDWI
-        min_px = ndfi.min_pixels_for_area(ref_cfg["min_area_m2"], pixel_size)  # reference MMU
-        water = evaluate.reference_from_mndwi(on_grid(ref_cfg["mndwi"], "bilinear"), ref_cfg["mndwi_threshold"],
-                                              cloud, min_px)
-        return water, cloud
-    return None, cloud  # no reference configured
+def _load_reference_on_grid(cfg, transform, shape, crs, pixel_size):
+    """Load the reference flood map and cloud mask on the analysis grid.
+
+    Parameters
+    ----------
+    cfg : dict
+        Complete configuration.
+    transform : tuple of float
+        GDAL geotransform of the analysis grid.
+    shape : tuple of int
+        ``(rows, cols)`` of the analysis grid.
+    crs : object
+        CRS of the analysis grid.
+    pixel_size : tuple of float
+        ``(xres, yres)`` in metres.
+
+    Returns
+    -------
+    reference : numpy.ndarray of bool or None
+        Reference flood / water, or None if none is configured.
+    cloud : numpy.ndarray of bool or None
+        Clouded pixels, or None.
+    """
+    ref_cfg = cfg["reference"]
+
+    def on_grid(path, method):
+        """Read a raster and put it on the analysis grid.
+
+        Parameters
+        ----------
+        path : str
+            Raster file.
+        method : str
+            Resampling method.
+
+        Returns
+        -------
+        numpy.ndarray
+            Values on the grid.
+        """
+        return grid.warp_to_grid(raster.read_raster(path), transform, shape,
+                                 crs, method).data
+
+    # Optional cloud mask (1 = cloud).
+    cloud = None
+    if ref_cfg["cloud_mask"]:
+        values = on_grid(ref_cfg["cloud_mask"], "nearest")
+        cloud = np.nan_to_num(values.astype(np.float32)) == 1
+    # Binary reference (1 = flood).
+    if ref_cfg["mask"]:
+        values = on_grid(ref_cfg["mask"], "nearest")
+        return np.nan_to_num(values.astype(np.float32)) == 1, cloud
+    # Optical water from MNDWI, with its own minimum mapping unit.
+    if ref_cfg["mndwi"]:
+        min_px = ndfi.min_pixels_for_area(ref_cfg["min_area_m2"], pixel_size)
+        water_map = evaluate.reference_from_mndwi(
+            on_grid(ref_cfg["mndwi"], "bilinear"),
+            ref_cfg["mndwi_threshold"], cloud, min_px)
+        return water_map, cloud
+    # No reference configured.
+    return None, cloud
 
 
 # --------------------------------------------------------------------------
 # Sweep
 # --------------------------------------------------------------------------
-def run_sweep(ndfi_raw, pixel_size, values, *, mode="db_abs", normalize_percentiles=None, water_masks=None,
-              slope=None, mask_missing_dem=False, reference=None, cloud=None, connectivity=8,
-              on_combination=None, on_radius=None, log_progress=True):
+def run_sweep(ndfi_raw, pixel_size, values, *, mode="db_abs",
+              normalize_percentiles=None, water_masks=None, slope=None,
+              mask_missing_dem=False, reference=None, cloud=None,
+              connectivity=8, on_combination=None, on_radius=None,
+              log_progress=True):
     """Evaluate every parameter combination on one NDFI image.
 
     Parameters
@@ -464,7 +950,7 @@ def run_sweep(ndfi_raw, pixel_size, values, *, mode="db_abs", normalize_percenti
     pixel_size : tuple of float
         ``(xres, yres)`` in metres.
     values : dict
-        Value lists for :data:`SWEEP_KEYS` (see :func:`sweep_values`).
+        Value lists for :data:`SWEEP_KEYS` (see :func:`expand_sweep`).
     mode : {"db_abs", "linear"}, default "db_abs"
         NDFI domain (sets the flood direction).
     normalize_percentiles : tuple of float, optional
@@ -483,8 +969,8 @@ def run_sweep(ndfi_raw, pixel_size, values, *, mode="db_abs", normalize_percenti
     connectivity : {4, 8}, default 8
         Region connectivity.
     on_combination : callable, optional
-        ``on_combination(params, flood, flood_map)`` for every combination
-        (e.g. to write maps or accumulate frequencies).
+        ``on_combination(params, flood, flood_map)`` for every
+        combination (e.g. to write maps or accumulate frequencies).
     on_radius : callable, optional
         ``on_radius(radius, norm)`` once per smoothed, rescaled NDFI.
     log_progress : bool, default True
@@ -496,59 +982,118 @@ def run_sweep(ndfi_raw, pixel_size, values, *, mode="db_abs", normalize_percenti
         One row per combination: parameters, threshold statistics, flood
         area, region count and (with a reference) agreement metrics.
     """
-    direction = ndfi.FLOOD_DIRECTION[mode]  # flooded side of the threshold
-    pixel_area = abs(pixel_size[0] * pixel_size[1])  # m^2 per pixel
-    min_px = {a: ndfi.min_pixels_for_area(a, pixel_size) for a in values["min_area_m2"]}  # MMU in pixels
-    waters = {b: (None if water_masks is None else water_masks[b]) for b in values["water_buffer_m"]}  # per buffer
-    slopes = {s: (None if slope is None else ndfi.slope_ok_mask(slope, s, mask_missing_dem))
-              for s in values["max_slope_deg"]}  # slope mask per angle
-    rows = []  # results table
-    n_total = int(np.prod([len(v) for v in values.values()]))  # combinations to evaluate
-    t_sweep = time.time()  # sweep timer for the ETA
-    for radius in values["focal_radius_m"]:  # outermost: the expensive smoothing
-        t0 = time.time()  # timing for progress messages
-        norm, lo, hi = ndfi.minmax_normalize(ndfi.focal_mean(ndfi_raw, radius, pixel_size),
-                                             normalize_percentiles)  # GEE focal_mean + unitScale
-        valid = np.isfinite(norm)  # pixels with an index value
-        mean, std = ndfi.scene_stats(norm)  # scene statistics for equation (4)
-        if on_radius is not None:  # e.g. write the smoothed index
+    # Flooded side of the threshold for this NDFI mode.
+    direction = ndfi.FLOOD_DIRECTION[mode]
+    # Square metres per pixel.
+    pixel_area = abs(pixel_size[0] * pixel_size[1])
+    # Minimum mapping unit of every swept area, in pixels.
+    min_px = {a: ndfi.min_pixels_for_area(a, pixel_size)
+              for a in values["min_area_m2"]}
+    # Water mask of every swept buffer (None when masking is off).
+    waters = {b: (None if water_masks is None else water_masks[b])
+              for b in values["water_buffer_m"]}
+    # Slope mask of every swept maximum slope (None when off).
+    slopes = {s: (None if slope is None
+                  else ndfi.gentle_slope_mask(slope, s, mask_missing_dem))
+              for s in values["max_slope_deg"]}
+    rows = []
+    # Total combinations, for progress messages.
+    n_total = int(np.prod([len(v) for v in values.values()]))
+    t_sweep = time.time()
+    # Outermost loop: the expensive smoothing, once per radius.
+    for radius in values["focal_radius_m"]:
+        t0 = time.time()
+        # GEE focal_mean, then unitScale.
+        smoothed = ndfi.focal_mean(ndfi_raw, radius, pixel_size)
+        norm, lo, hi = ndfi.minmax_normalize(smoothed, normalize_percentiles)
+        # Pixels with an index value.
+        valid = np.isfinite(norm)
+        # Scene statistics for equation (4).
+        mean, std = ndfi.scene_mean_std(norm)
+        # e.g. write the smoothed index.
+        if on_radius is not None:
             on_radius(radius, norm)
-        for max_slope, buffer in itertools.product(values["max_slope_deg"], values["water_buffer_m"]):  # masks
-            water, slope_ok = waters[buffer], slopes[max_slope]  # masks for this combination
-            domain = valid if slope_ok is None else (valid & slope_ok)  # evaluated (not masked) pixels
-            ref = None if reference is None else (reference & ~water if water is not None else reference)  # new water only
-            for k in values["k"]:  # threshold coefficients
-                thr = ndfi.threshold_value(mean, std, k, direction)  # equation (4)
-                regions = ndfi.Regions(ndfi.flood_candidates(norm, thr, direction, valid, water, slope_ok),
-                                       connectivity)  # label once per threshold
-                for area in values["min_area_m2"]:  # cheap size filters
-                    flood = regions.keep(min_px[area])  # final flood pixels
-                    params = dict(focal_radius_m=radius, max_slope_deg=max_slope, water_buffer_m=buffer,
-                                  k=k, min_area_m2=area)  # this combination
-                    row = dict(params, min_pixels=min_px[area], threshold=thr, ndfi_mean=mean, ndfi_std=std,
+        # Every mask combination for this radius.
+        for max_slope, buffer in itertools.product(values["max_slope_deg"],
+                                                   values["water_buffer_m"]):
+            water_mask, slope_ok = waters[buffer], slopes[max_slope]
+            # Pixels that are evaluated (not masked).
+            domain = valid if slope_ok is None else (valid & slope_ok)
+            # The reference only counts new water.
+            if reference is None:
+                ref = None
+            elif water_mask is not None:
+                ref = reference & ~water_mask
+            else:
+                ref = reference
+            for k in values["k"]:
+                # Equation (4).
+                thr = ndfi.compute_threshold(mean, std, k, direction)
+                # Label the candidate regions once per threshold.
+                candidates = ndfi.flood_candidates(norm, thr, direction,
+                                                   valid, water_mask,
+                                                   slope_ok)
+                regions = ndfi.ConnectedRegions(candidates, connectivity)
+                # Each minimum area is a cheap size filter.
+                for area in values["min_area_m2"]:
+                    flood = regions.mask_at_least(min_px[area])
+                    params = dict(focal_radius_m=radius,
+                                  max_slope_deg=max_slope,
+                                  water_buffer_m=buffer, k=k,
+                                  min_area_m2=area)
+                    # One row of sweep_results.csv.
+                    row = dict(params, min_pixels=min_px[area],
+                               threshold=thr, ndfi_mean=mean, ndfi_std=std,
                                rescale_min=lo, rescale_max=hi,
-                               flood_area_m2=float(np.count_nonzero(flood) * pixel_area),
-                               n_regions=regions.count(min_px[area]))  # table row
-                    if ref is not None:  # agreement with the reference
-                        row.update(evaluate.agreement_metrics(flood, ref, cloud, domain, pixel_area))
-                    rows.append(row)  # store the row
-                    if on_combination is not None:  # caller-side outputs
-                        on_combination(params, flood, ndfi.flood_map(flood, valid, water, slope_ok))
-        if not log_progress:  # e.g. the single-combination rerun of the best map
+                               flood_area_m2=float(np.count_nonzero(flood)
+                                                   * pixel_area),
+                               n_regions=regions.count_at_least(
+                                   min_px[area]))
+                    # Agreement with the reference.
+                    if ref is not None:
+                        row.update(evaluate.agreement_metrics(
+                            flood, ref, cloud, domain, pixel_area))
+                    rows.append(row)
+                    # Caller-side outputs (maps, frequencies).
+                    if on_combination is not None:
+                        flood_map = ndfi.encode_flood_map(flood, valid,
+                                                          water_mask,
+                                                          slope_ok)
+                        on_combination(params, flood, flood_map)
+        # e.g. the single-combination rerun of the best map.
+        if not log_progress:
             continue
-        elapsed = time.time() - t_sweep  # time so far
-        eta = elapsed / len(rows) * (n_total - len(rows))  # linear estimate of the remaining time
-        LOG.info("radius %g m: %d/%d combinations (%s for this radius, ~%s remaining)", radius, len(rows),
-                 n_total, _duration(time.time() - t0), _duration(eta))  # progress
+        # Linear estimate of the remaining time.
+        elapsed = time.time() - t_sweep
+        eta = elapsed / len(rows) * (n_total - len(rows))
+        LOG.info("radius %g m: %d/%d combinations (%s for this radius, ~%s "
+                 "remaining)", radius, len(rows), n_total,
+                 format_duration(time.time() - t0), format_duration(eta))
     return rows
 
 
-def best_row(rows, metric):
-    """Row with the highest ``metric`` (NaN never wins; first row on ties), or None."""
-    scores = [r.get(metric, float("nan")) for r in rows]  # metric per row
-    scores = [-np.inf if (s is None or np.isnan(s)) else s for s in scores]  # NaN never wins
-    if not np.isfinite(max(scores)):  # metric unavailable everywhere
+def select_best_row(rows, metric):
+    """Return the row with the highest value of a metric.
+
+    Parameters
+    ----------
+    rows : list of dict
+        Sweep rows.
+    metric : str
+        Column to maximize.
+
+    Returns
+    -------
+    dict or None
+        The best row (NaN never wins; the first row wins ties), or None if
+        the metric is unavailable everywhere.
+    """
+    # Metric per row; missing or NaN values can never win.
+    scores = [r.get(metric, float("nan")) for r in rows]
+    scores = [-np.inf if (s is None or np.isnan(s)) else s for s in scores]
+    if not np.isfinite(max(scores)):
         return None
+    # argmax returns the first maximum.
     return rows[int(np.argmax(scores))]
 
 
@@ -564,283 +1109,530 @@ def run_workflow(config):
     Parameters
     ----------
     config : str, pathlib.Path or dict
-        YAML path or configuration dictionary (see :data:`DEFAULT_CONFIG`).
+        YAML path or configuration dictionary (see
+        :data:`DEFAULT_CONFIG`).
 
     Returns
     -------
     dict
         Summary also written to ``summary.json`` in the output folder.
+
+    Raises
+    ------
+    ValueError
+        For invalid settings (checked before any heavy processing).
+    FileNotFoundError
+        If a configured input is missing.
     """
-    cfg = load_config(config)  # complete configuration
-    pre_paths, post_paths = _as_list(cfg["pre_flood"]), _as_list(cfg["post_flood"])  # inputs
-    if not pre_paths or not post_paths:  # both stacks are required
-        raise ValueError("at least one pre_flood and one post_flood image are required")
-    if cfg["ndfi"]["mode"] not in ndfi.MODES:  # validate early
+    cfg = load_config(config)
+    # Both stacks of scans are required.
+    pre_paths = _as_list(cfg["pre_flood"])
+    post_paths = _as_list(cfg["post_flood"])
+    if not pre_paths or not post_paths:
+        raise ValueError(
+            "at least one pre_flood and one post_flood image are required")
+    # Validate the options early.
+    if cfg["ndfi"]["mode"] not in ndfi.MODES:
         raise ValueError(f"ndfi.mode must be one of {ndfi.MODES}")
-    if cfg["outputs"]["select_by"] not in evaluate.METRICS:  # validate early
-        raise ValueError(f"outputs.select_by must be one of {evaluate.METRICS}")
-    wcfg = cfg["ancillary"]["water"]  # water sources (validated before any processing)
-    for src in [wcfg.get("source")] + [e.get("source") for e in (wcfg.get("extra") or [])]:
-        if src in water.REMOVED_SOURCES or (src is not None and src not in water.SOURCES):
-            raise ValueError(f"ancillary.water source {src!r} is not available; use one of {water.SOURCES} "
-                             "(C-CAP image-service, NAIP and JRC water masking were removed)")
-    values = sweep_values(cfg)  # expanded sweep (validates the specs)
-    _check_inputs_exist(cfg)  # fail before any heavy processing
-    out_dir = Path(cfg["output_dir"])  # output folder
-    out_dir.mkdir(parents=True, exist_ok=True)  # create it
-    handler = _attach_run_log(out_dir)  # run.log next to the results
+    if cfg["outputs"]["select_by"] not in evaluate.METRICS:
+        raise ValueError(
+            f"outputs.select_by must be one of {evaluate.METRICS}")
+    # Water sources, validated before any processing.
+    wcfg = cfg["ancillary"]["water"]
+    sources = ([wcfg.get("source")]
+               + [e.get("source") for e in (wcfg.get("extra") or [])])
+    for src in sources:
+        removed = src in water.REMOVED_SOURCES
+        unknown = src is not None and src not in water.SOURCES
+        if removed or unknown:
+            raise ValueError(
+                f"ancillary.water source {src!r} is not available; use one "
+                f"of {water.SOURCES} (C-CAP image-service, NAIP and JRC "
+                "water masking were removed)")
+    # Expanded sweep (validates the specs).
+    values = expand_sweep(cfg)
+    # Fail before any heavy processing.
+    _check_inputs_exist(cfg)
+    # Output folder and its run.log.
+    out_dir = Path(cfg["output_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    handler = attach_log_file(out_dir / "run.log")
     try:
-        return _run(cfg, values, pre_paths, post_paths, out_dir)  # the actual work
-    except Exception:  # keep the traceback in run.log too
+        return _run_pipeline(cfg, values, pre_paths, post_paths, out_dir)
+    except Exception:
+        # Keep the traceback in run.log too.
         LOG.exception("run failed")
         raise
     finally:
-        PACKAGE_LOGGER.removeHandler(handler)  # do not leak handlers across runs
-        handler.close()
+        detach_log_file(handler)
 
 
-def _run(cfg, values, pre_paths, post_paths, out_dir):
-    """Body of :func:`run_workflow` (logging already set up)."""
-    t_start = time.time()  # total run time
-    outs, anc = cfg["outputs"], cfg["ancillary"]  # output and ancillary settings
-    mode = cfg["ndfi"]["mode"]  # db_abs or linear
-    n_comb = int(np.prod([len(v) for v in values.values()]))  # number of combinations
-    summary = {"config": cfg, "warnings": [], "images": [], "outputs": {}, "n_combinations": n_comb}  # run record
+def _run_pipeline(cfg, values, pre_paths, post_paths, out_dir):
+    """Run the eight workflow steps (body of :func:`run_workflow`).
+
+    Parameters
+    ----------
+    cfg : dict
+        Complete configuration.
+    values : dict
+        Expanded sweep (see :func:`expand_sweep`).
+    pre_paths, post_paths : list of str
+        Reference and flood scans.
+    out_dir : pathlib.Path
+        Output folder (exists; logging is set up).
+
+    Returns
+    -------
+    dict
+        Run summary (also written to ``summary.json``).
+    """
+    t_start = time.time()
+    # Output and ancillary settings, NDFI mode.
+    outs, anc = cfg["outputs"], cfg["ancillary"]
+    mode = cfg["ndfi"]["mode"]
+    # Number of parameter combinations.
+    n_comb = int(np.prod([len(v) for v in values.values()]))
+    # Run record, written to summary.json at the end.
+    summary = {"config": cfg, "warnings": [], "images": [], "outputs": {},
+               "n_combinations": n_comb}
 
     def warn(message):
-        """Log a warning now and keep it for the summary."""
+        """Log a warning now and keep it for the summary.
+
+        Parameters
+        ----------
+        message : str
+            Warning text.
+        """
         LOG.warning(message)
         summary["warnings"].append(message)
 
-    LOG.info("capella_flood %s | output folder: %s", __import__("capella_flood").__version__, out_dir)
-    LOG.info("inputs: %d pre-flood scan(s), %d post-flood scan(s); NDFI mode %s; %d parameter combination(s)",
-             len(pre_paths), len(post_paths), mode, n_comb)
+    LOG.info("capella_flood %s | output folder: %s", __version__, out_dir)
+    LOG.info("inputs: %d pre-flood scan(s), %d post-flood scan(s); NDFI "
+             "mode %s; %d parameter combination(s)", len(pre_paths),
+             len(post_paths), mode, n_comb)
 
-    # 1. scan headers and metadata --------------------------------------------------
-    with _Step(1, "Reading scan headers and Capella metadata"):
-        opened = [open_sar(p, cfg) for p in pre_paths + post_paths]  # (header, info, calibrate) per scan
-        summary["images"] = [info for _, info, _ in opened]  # provenance
-        names = [Path(p).name for p in pre_paths + post_paths]  # labels for messages
-        for role, name, info in zip(["pre"] * len(pre_paths) + ["post"] * len(post_paths), names, summary["images"]):
-            LOG.info("%-4s %s: %d x %d px at %.2f m, %s, pol %s, incidence %s deg, %s, scale factor %s", role, name,
-                     *info["native_shape"], info["native_pixel_size"][0], info["input_scale"], info["polarization"],
-                     info["incidence_angle"], info["start_time"], info["scale_factor"])
-        for w in raster.compatibility_warnings(summary["images"], names, cfg["max_incidence_difference_deg"]):
-            warn(w)  # geometry checks
+    # ---- 1. Scan headers and metadata ----------------------------------
+    with _LoggedStep(1, "Reading scan headers and Capella metadata"):
+        # (header, info, calibrate) per scan.
+        opened = [inspect_sar_scan(p, cfg) for p in pre_paths + post_paths]
+        summary["images"] = [info for _, info, _ in opened]
+        # File names as labels for messages.
+        names = [Path(p).name for p in pre_paths + post_paths]
+        roles = ["pre"] * len(pre_paths) + ["post"] * len(post_paths)
+        for role, name, info in zip(roles, names, summary["images"]):
+            LOG.info("%-4s %s: %d x %d px at %.2f m, %s, pol %s, incidence "
+                     "%s deg, %s, scale factor %s", role, name,
+                     *info["native_shape"], info["native_pixel_size"][0],
+                     info["input_scale"], info["polarization"],
+                     info["incidence_angle"], info["start_time"],
+                     info["scale_factor"])
+        # Geometry checks.
+        for w in raster.check_scan_compatibility(
+                summary["images"], names,
+                cfg["max_incidence_difference_deg"]):
+            warn(w)
 
-    # 2. analysis grid --------------------------------------------------------------
-    with _Step(2, "Defining the common analysis grid"):
-        transform, shape, crs = grid.common_grid([h for h, _, _ in opened], cfg["resolution_m"])  # analysis grid
-        epsg = raster.crs_epsg(crs)  # grid EPSG code
-        if grid.is_geographic(crs):  # metres are assumed everywhere below
-            raise ValueError("analysis grid is geographic (degrees); use projected (e.g. UTM) inputs")
+    # ---- 2. Analysis grid ----------------------------------------------
+    with _LoggedStep(2, "Defining the common analysis grid"):
+        transform, shape, crs = grid.compute_common_grid(
+            [h for h, _, _ in opened], cfg["resolution_m"])
+        epsg = raster.epsg_from_crs(crs)
+        # Metres are assumed everywhere below.
+        if grid.is_geographic_crs(crs):
+            raise ValueError("analysis grid is geographic (degrees); use "
+                             "projected (e.g. UTM) inputs")
+        # Downloads and vectors are placed with the built-in UTM
+        # projection, which raises here if the grid is not WGS84 / UTM.
         if (anc["dem"].get("source") in ("usgs_3dep", "copernicus_glo30")
                 or anc["water"].get("source") in ("nhd", "vector")):
-            grid.utm_zone_from_epsg(epsg)  # downloads / vectors are placed with the built-in UTM projection
-        pixel_size = (abs(transform[1]), abs(transform[5]))  # (xres, yres) in metres
-        n_px = shape[0] * shape[1]  # grid size
-        summary["grid"] = dict(transform=list(transform), shape=list(shape), epsg=epsg, pixel_size_m=list(pixel_size))
-        (out_dir / "grid.json").write_text(json.dumps(summary["grid"], indent=2))  # grid record
-        LOG.info("grid: %d x %d px at %.2f m (%.2f x %.2f km, EPSG:%s), %.1f M pixels, ~%.1f GB working memory",
-                 shape[0], shape[1], pixel_size[0], shape[1] * pixel_size[0] / 1e3, shape[0] * pixel_size[1] / 1e3,
-                 epsg, n_px / 1e6, n_px * 40 / 1e9)
-        LOG.info("the grid is the overlap of the scans' bounding rectangles; Capella footprints are tilted inside "
-                 "their rectangles, so part of the grid has no data in either scan")
+            grid.utm_zone_from_epsg(epsg)
+        pixel_size = (abs(transform[1]), abs(transform[5]))
+        n_px = shape[0] * shape[1]
+        # Grid record.
+        summary["grid"] = dict(transform=list(transform), shape=list(shape),
+                               epsg=epsg, pixel_size_m=list(pixel_size))
+        (out_dir / "grid.json").write_text(
+            json.dumps(summary["grid"], indent=2))
+        LOG.info("grid: %d x %d px at %.2f m (%.2f x %.2f km, EPSG:%s), "
+                 "%.1f M pixels, ~%.1f GB working memory", shape[0],
+                 shape[1], pixel_size[0], shape[1] * pixel_size[0] / 1e3,
+                 shape[0] * pixel_size[1] / 1e3, epsg, n_px / 1e6,
+                 n_px * 40 / 1e9)
+        LOG.info("the grid is the overlap of the scans' bounding "
+                 "rectangles; Capella footprints are tilted inside their "
+                 "rectangles, so part of the grid has no data in either "
+                 "scan")
 
-    # 3. calibrate + average each scan; composites built incrementally --------------
-    with _Step(3, "Calibrating and averaging scans onto the grid"):
-        before, after = ndfi.Composite("mean"), ndfi.Composite("min")  # running composites
-        footprint = {}  # valid grid pixels per scan
-        for i, (path, name, (header, _, calibrate)) in enumerate(zip(pre_paths + post_paths, names, opened)):
-            t0 = time.time()  # per-scan timer
-            sigma0 = _align_scan(path, header, calibrate, transform, shape, crs)  # streamed calibration + averaging
-            valid = np.isfinite(sigma0)  # pixels with data
-            looks = (pixel_size[0] * pixel_size[1]) / (header.res[0] * header.res[1])  # native px per grid px
-            LOG.info("%s: %.1f%% of grid covered, median sigma0 %.1f dB, ~%.0f native px averaged per grid px (%s)",
-                     name, _pct(valid), 10 * np.log10(np.nanmedian(sigma0)) if valid.any() else float("nan"),
-                     looks, _duration(time.time() - t0))
-            if not valid.any():  # nothing usable
-                raise ValueError(f"{name} has no valid pixels on the analysis grid")
-            footprint[name] = int(np.count_nonzero(valid))  # footprint size on the grid
-            if outs["write_intermediates"]:  # per-scan sigma0 on the grid
-                _write(out_dir, f"sigma0_{Path(name).stem}.tif", transform, crs, sigma0)
-            img = raster.intensity_to_db(sigma0) if mode == "db_abs" else sigma0  # GEE averages dB values
-            img[~valid] = np.nan  # keep NaN nodata
-            (before if i < len(pre_paths) else after).add(img)  # update the right composite
-            del sigma0, img, valid  # free per-scan memory
-        mean_before, min_after = before.result(), after.result()  # composites
-        del before, after  # free the accumulators
+    # ---- 3. Calibrate + average each scan; build the composites --------
+    with _LoggedStep(3, "Calibrating and averaging scans onto the grid"):
+        # Running composites: mean of the pre scans, min of the post scans.
+        before = ndfi.TemporalComposite("mean")
+        after = ndfi.TemporalComposite("min")
+        # Valid grid pixels per scan.
+        footprint = {}
+        scans = zip(pre_paths + post_paths, names, opened)
+        for i, (path, name, (header, _, calibrate)) in enumerate(scans):
+            t0 = time.time()
+            # Streamed calibration + averaging.
+            sigma0 = _average_scan_onto_grid(path, header, calibrate,
+                                             transform, shape, crs)
+            valid = np.isfinite(sigma0)
+            # Native pixels averaged into each grid pixel.
+            looks = ((pixel_size[0] * pixel_size[1])
+                     / (header.res[0] * header.res[1]))
+            if valid.any():
+                median_db = 10 * np.log10(np.nanmedian(sigma0))
+            else:
+                median_db = float("nan")
+            LOG.info("%s: %.1f%% of grid covered, median sigma0 %.1f dB, "
+                     "~%.0f native px averaged per grid px (%s)", name,
+                     _percent_true(valid), median_db, looks,
+                     format_duration(time.time() - t0))
+            if not valid.any():
+                raise ValueError(
+                    f"{name} has no valid pixels on the analysis grid")
+            footprint[name] = int(np.count_nonzero(valid))
+            # Per-scan sigma0 on the grid.
+            if outs["write_intermediates"]:
+                _write_grid_raster(out_dir, f"sigma0_{Path(name).stem}.tif",
+                                   transform, crs, sigma0)
+            # GEE averages dB values; the linear mode keeps intensity.
+            if mode == "db_abs":
+                img = raster.intensity_to_db(sigma0)
+            else:
+                img = sigma0
+            img[~valid] = np.nan
+            # Update the right composite.
+            (before if i < len(pre_paths) else after).add(img)
+            # Free per-scan memory.
+            del sigma0, img, valid
+        mean_before, min_after = before.result(), after.result()
+        del before, after
 
-    # 4. ancillary layers -----------------------------------------------------------
-    with _Step(4, f"Preparing permanent water ({anc['water']['source']}) and slope ({anc['dem']['source']})"):
-        both = np.isfinite(mean_before) & np.isfinite(min_after)  # pixels covered by pre and post scans
-        n_both = int(np.count_nonzero(both))  # overlap size
-        LOG.info("pre and post scans overlap on %.1f%% of the grid rectangle, i.e. on %s of the scan footprints",
-                 _pct(both), ", ".join(f"{100 * n_both / n:.0f}% of {k}" for k, n in footprint.items()))
-        water_masks = water.water_masks(anc["water"], transform, shape, crs, anc["cache_dir"],
-                                        values["water_buffer_m"], pixel_size)  # {buffer: mask} or None
+    # ---- 4. Ancillary layers -------------------------------------------
+    title = (f"Preparing permanent water ({anc['water']['source']}) and "
+             f"slope ({anc['dem']['source']})")
+    with _LoggedStep(4, title):
+        # Pixels covered by both the pre and the post composite.
+        both = np.isfinite(mean_before) & np.isfinite(min_after)
+        n_both = int(np.count_nonzero(both))
+        share_of_footprints = ", ".join(f"{100 * n_both / n:.0f}% of {k}"
+                                        for k, n in footprint.items())
+        LOG.info("pre and post scans overlap on %.1f%% of the grid "
+                 "rectangle, i.e. on %s of the scan footprints",
+                 _percent_true(both), share_of_footprints)
+        # {buffer: mask}, or None when water masking is off.
+        water_masks = water.build_water_masks(
+            anc["water"], transform, shape, crs, anc["cache_dir"],
+            values["water_buffer_m"], pixel_size)
         if water_masks is not None:
             LOG.info("permanent water inside the scan overlap: %s", ", ".join(
-                f"{100 * np.count_nonzero(m & both) / max(n_both, 1):.1f}% (buffer {b:g} m)"
-                for b, m in water_masks.items()))
-        slope = ancillary.slope(anc["dem"], transform, shape, crs, anc["cache_dir"])  # degrees
-        if outs["write_intermediates"]:  # inspectable ancillary layers
-            if slope is not None:
-                _write(out_dir, "slope_deg.tif", transform, crs, slope)
-        if slope is not None and not np.isfinite(slope).any():  # no DEM at all
+                f"{100 * np.count_nonzero(m & both) / max(n_both, 1):.1f}% "
+                f"(buffer {b:g} m)" for b, m in water_masks.items()))
+        # Slope in degrees (None when off).
+        slope = ancillary.slope_on_grid(anc["dem"], transform, shape, crs,
+                                        anc["cache_dir"])
+        if outs["write_intermediates"] and slope is not None:
+            _write_grid_raster(out_dir, "slope_deg.tif", transform, crs,
+                               slope)
+        if slope is not None and not np.isfinite(slope).any():
             warn("no DEM data covers the grid; slope mask has no effect "
-                 "(outside the US use ancillary.dem.source: copernicus_glo30)")
-        pre_db = mean_before if mode == "db_abs" else raster.intensity_to_db(mean_before)  # reference in dB
-        if water_masks is not None and outs["write_intermediates"]:  # final mask(s) used by the sweep
+                 "(outside the US use ancillary.dem.source: "
+                 "copernicus_glo30)")
+        # Reference composite in dB (for the normalization in step 5).
+        if mode == "db_abs":
+            pre_db = mean_before
+        else:
+            pre_db = raster.intensity_to_db(mean_before)
+        # The final mask(s) used by the sweep, for inspection.
+        if water_masks is not None and outs["write_intermediates"]:
             for b, mask in water_masks.items():
-                _write(out_dir, f"permanent_water_w{b:g}.tif", transform, crs, mask, np.uint8, 255)
+                _write_grid_raster(out_dir, f"permanent_water_w{b:g}.tif",
+                                   transform, crs, mask, np.uint8, 255)
 
-    # 5. radiometric normalization and NDFI ------------------------------------------
-    with _Step(5, "Normalizing the scans radiometrically and computing the NDFI"):
-        norm_cfg = cfg["normalization"]  # relative radiometric normalization settings
-        post_db = min_after if mode == "db_abs" else raster.intensity_to_db(min_after)  # flood composite in dB
-        LOG.info("median backscatter before normalization: pre %.1f dB, post %.1f dB",
-                 float(np.nanmedian(pre_db[both])), float(np.nanmedian(post_db[both])))
-        if norm_cfg.get("enabled", True):  # relative radiometric normalization (refs in ndfi.radiometric_offset)
-            stable = both.copy()  # pixels allowed in the estimate
-            if water_masks is not None and norm_cfg.get("exclude_water", True):  # permanent water is not land
-                stable &= ~water_masks[max(water_masks)]  # most inclusive water mask (largest buffer)
-            offset, info = ndfi.radiometric_offset(pre_db, post_db, stable, norm_cfg.get("method", "mode"))
-            summary["normalization"] = info  # record the estimate
-            if offset is None:  # not enough stable land
+    # ---- 5. Radiometric normalization and NDFI -------------------------
+    with _LoggedStep(5, "Normalizing the scans radiometrically and "
+                        "computing the NDFI"):
+        norm_cfg = cfg["normalization"]
+        # Flood composite in dB.
+        if mode == "db_abs":
+            post_db = min_after
+        else:
+            post_db = raster.intensity_to_db(min_after)
+        LOG.info("median backscatter before normalization: pre %.1f dB, "
+                 "post %.1f dB", float(np.nanmedian(pre_db[both])),
+                 float(np.nanmedian(post_db[both])))
+        # Relative radiometric normalization (references in
+        # ndfi.estimate_radiometric_offset).
+        if norm_cfg.get("enabled", True):
+            # Pixels allowed in the estimate: covered by both scans ...
+            stable = both.copy()
+            # ... and not permanent water, using the most inclusive mask
+            # (largest buffer).
+            if water_masks is not None and norm_cfg.get("exclude_water",
+                                                        True):
+                stable &= ~water_masks[max(water_masks)]
+            offset, info = ndfi.estimate_radiometric_offset(
+                pre_db, post_db, stable, norm_cfg.get("method", "mode"))
+            summary["normalization"] = info
+            if offset is None:
+                # Not enough stable land.
                 warn(f"radiometric normalization skipped ({info['reason']})")
             else:
-                LOG.info("post - pre difference over %d stable pixels: mode %.2f dB, median %.2f dB "
-                         "(5-95%%: %.1f to %.1f dB)", info["n_pixels"], info["mode_db"], info["median_db"],
-                         info["p05_db"], info["p95_db"])
-                if abs(offset) > norm_cfg.get("max_offset_db", 15.0):  # implausible: refuse to apply
-                    warn(f"estimated offset {offset:.1f} dB exceeds max_offset_db; normalization not applied")
+                LOG.info("post - pre difference over %d stable pixels: mode "
+                         "%.2f dB, median %.2f dB (5-95%%: %.1f to %.1f dB)",
+                         info["n_pixels"], info["mode_db"],
+                         info["median_db"], info["p05_db"], info["p95_db"])
+                if abs(offset) > norm_cfg.get("max_offset_db", 15.0):
+                    # Implausible: refuse to apply it.
+                    warn(f"estimated offset {offset:.1f} dB exceeds "
+                         "max_offset_db; normalization not applied")
                 else:
-                    if mode == "db_abs":  # composites are in dB
+                    if mode == "db_abs":
+                        # Composites in dB: subtract the offset.
                         min_after = min_after - np.float32(offset)
-                    else:  # linear power: divide by the offset factor
-                        min_after = min_after * np.float32(10 ** (-offset / 10))
-                    LOG.info("normalization: removed %+.2f dB from the post-flood composite (%s method)", offset,
+                    else:
+                        # Linear power: divide by the offset factor.
+                        min_after = min_after * np.float32(
+                            10 ** (-offset / 10))
+                    LOG.info("normalization: removed %+.2f dB from the "
+                             "post-flood composite (%s method)", offset,
                              norm_cfg.get("method", "mode"))
-                    if abs(offset) > 3:  # large offsets deserve attention
-                        warn(f"the scans differ by {offset:+.1f} dB over stable land; incidence angles explain "
-                             "about 1 dB at most, so check the calibration of both products")
+                    # Large offsets deserve attention.
+                    if abs(offset) > 3:
+                        warn(f"the scans differ by {offset:+.1f} dB over "
+                             "stable land; incidence angles explain about "
+                             "1 dB at most, so check the calibration of "
+                             "both products")
         else:
-            LOG.info("radiometric normalization disabled (normalization.enabled: false)")
-        del post_db, pre_db  # dB copies no longer needed
-        if mode == "db_abs":  # abs() of positive dB is not monotonic
-            frac = max(ndfi.positive_db_fraction(mean_before), ndfi.positive_db_fraction(min_after))  # worst case
-            summary["positive_db_fraction"] = frac  # record it
+            LOG.info("radiometric normalization disabled "
+                     "(normalization.enabled: false)")
+        # The dB copies are no longer needed.
+        del post_db, pre_db
+        # abs() of positive dB is not monotonic: report how many pixels
+        # are affected (worst of the two composites).
+        if mode == "db_abs":
+            frac = max(ndfi.positive_db_fraction(mean_before),
+                       ndfi.positive_db_fraction(min_after))
+            summary["positive_db_fraction"] = frac
             LOG.info("pixels at or above 0 dB: %.3f%%", 100 * frac)
-            if frac > 0.001:  # more than 0.1 % of pixels
-                warn(f"{100 * frac:.2f}% of pixels are >= 0 dB; abs(dB) folds them - consider ndfi.mode: linear")
-        ndfi_raw = ndfi.compute_ndfi(mean_before, min_after, mode)  # Hamidi et al. (2023) eq. 1; Cian et al. (2018)
-        mean, std = ndfi.scene_stats(ndfi_raw)  # raw index statistics
-        LOG.info("NDFI mean %.3f, std %.3f (unchanged pixels should be near 0); flooded pixels are %s",
-                 mean, std, ndfi.FLOOD_DIRECTION[mode])
-        if outs["write_intermediates"]:  # composites and raw index
-            _write(out_dir, "mean_before.tif", transform, crs, mean_before)
-            _write(out_dir, "min_after_normalized.tif", transform, crs, min_after)
-            _write(out_dir, "ndfi_raw.tif", transform, crs, ndfi_raw)
-        del mean_before, min_after, both  # only the index is needed from here on
+            if frac > 0.001:
+                warn(f"{100 * frac:.2f}% of pixels are >= 0 dB; abs(dB) "
+                     "folds them - consider ndfi.mode: linear")
+        # Hamidi et al. (2023) eq. 1; Cian et al. (2018) in linear mode.
+        ndfi_raw = ndfi.compute_ndfi(mean_before, min_after, mode)
+        mean, std = ndfi.scene_mean_std(ndfi_raw)
+        LOG.info("NDFI mean %.3f, std %.3f (unchanged pixels should be near "
+                 "0); flooded pixels are %s", mean, std,
+                 ndfi.FLOOD_DIRECTION[mode])
+        # Composites and raw index.
+        if outs["write_intermediates"]:
+            _write_grid_raster(out_dir, "mean_before.tif", transform, crs,
+                               mean_before)
+            _write_grid_raster(out_dir, "min_after_normalized.tif",
+                               transform, crs, min_after)
+            _write_grid_raster(out_dir, "ndfi_raw.tif", transform, crs,
+                               ndfi_raw)
+        # Only the index is needed from here on.
+        del mean_before, min_after, both
 
-    # 6. optional reference ---------------------------------------------------------
-    with _Step(6, "Loading the reference flood map"):
-        reference, cloud = _load_reference(cfg, transform, shape, crs, pixel_size)  # reference flood map
-        if reference is None:  # nothing configured
-            LOG.info("no reference configured: agreement metrics and 'best' selection are skipped")
+    # ---- 6. Optional reference -----------------------------------------
+    with _LoggedStep(6, "Loading the reference flood map"):
+        reference, cloud = _load_reference_on_grid(cfg, transform, shape,
+                                                   crs, pixel_size)
+        if reference is None:
+            LOG.info("no reference configured: agreement metrics and "
+                     "'best' selection are skipped")
         else:
-            LOG.info("reference flood/water covers %.2f%% of the grid%s", _pct(reference),
-                     "" if cloud is None else f"; clouds cover {_pct(cloud):.2f}%")
-            if outs["write_intermediates"]:  # save the reference used
-                _write(out_dir, "reference.tif", transform, crs, reference, np.uint8, 255)
+            cloud_note = ("" if cloud is None else
+                          f"; clouds cover {_percent_true(cloud):.2f}%")
+            LOG.info("reference flood/water covers %.2f%% of the grid%s",
+                     _percent_true(reference), cloud_note)
+            # Save the reference used.
+            if outs["write_intermediates"]:
+                _write_grid_raster(out_dir, "reference.tif", transform, crs,
+                                   reference, np.uint8, 255)
 
-    # 7. sweep ----------------------------------------------------------------------
-    with _Step(7, f"Sweeping {n_comb} parameter combination(s)"):
-        for key in SWEEP_KEYS:  # describe the sweep
-            LOG.info("  %-17s %s", key, ", ".join(f"{v:g}" for v in values[key]))
-        freq = np.zeros(shape, dtype=np.uint16) if (outs["frequency_map"] and n_comb > 1) else None  # counts
-        write_all = outs["write_maps"] == "all"  # one map per combination
-        sweep_kw = dict(mode=mode, normalize_percentiles=cfg["ndfi"]["normalize_percentiles"], water_masks=water_masks,
-                        slope=slope, mask_missing_dem=anc["dem"].get("mask_missing", False),
-                        connectivity=cfg["connectivity"])  # shared sweep settings
+    # ---- 7. Sweep ------------------------------------------------------
+    with _LoggedStep(7, f"Sweeping {n_comb} parameter combination(s)"):
+        # Describe the sweep.
+        for key in SWEEP_KEYS:
+            LOG.info("  %-17s %s", key,
+                     ", ".join(f"{v:g}" for v in values[key]))
+        # Per-pixel count of combinations that flag flood.
+        if outs["frequency_map"] and n_comb > 1:
+            freq = np.zeros(shape, dtype=np.uint16)
+        else:
+            freq = None
+        # One map per combination?
+        write_all = outs["write_maps"] == "all"
+        # Settings shared by the sweep and the rerun of the best map.
+        sweep_kw = dict(
+            mode=mode,
+            normalize_percentiles=cfg["ndfi"]["normalize_percentiles"],
+            water_masks=water_masks, slope=slope,
+            mask_missing_dem=anc["dem"].get("mask_missing", False),
+            connectivity=cfg["connectivity"])
 
         def on_combination(params, flood, fmap):
-            """Accumulate frequencies and write per-combination maps."""
-            if freq is not None:  # frequency of flood detection
+            """Accumulate frequencies and write per-combination maps.
+
+            Parameters
+            ----------
+            params : dict
+                Parameters of the combination.
+            flood : numpy.ndarray of bool
+                Final flood pixels.
+            fmap : numpy.ndarray of uint8
+                Coded flood map.
+            """
+            if freq is not None:
                 freq[flood] += 1
-            if write_all:  # every map
-                _write(out_dir / "maps", f"flood_{_tag(params)}.tif", transform, crs, fmap, np.uint8, ndfi.MASKED)
+            if write_all:
+                _write_grid_raster(out_dir / "maps",
+                                   f"flood_{combination_tag(params)}.tif",
+                                   transform, crs, fmap, np.uint8,
+                                   ndfi.MASKED)
 
         def on_radius(radius, norm):
-            """Save the smoothed, rescaled NDFI of each radius."""
-            if outs["write_intermediates"]:
-                _write(out_dir, f"ndfi_norm_r{radius:g}.tif", transform, crs, norm)
+            """Save the smoothed, rescaled NDFI of each radius.
 
-        rows = run_sweep(ndfi_raw, pixel_size, values, reference=reference, cloud=cloud,
-                         on_combination=on_combination, on_radius=on_radius, **sweep_kw)  # all combinations
-        table = out_dir / "sweep_results.csv"  # results table
-        with open(table, "w", newline="") as fh:  # write the table
-            writer = csv.DictWriter(fh, fieldnames=list(rows[0]))  # header from the first row
+            Parameters
+            ----------
+            radius : float
+                Focal radius (m).
+            norm : numpy.ndarray
+                Smoothed, rescaled NDFI.
+            """
+            if outs["write_intermediates"]:
+                _write_grid_raster(out_dir, f"ndfi_norm_r{radius:g}.tif",
+                                   transform, crs, norm)
+
+        # All combinations.
+        rows = run_sweep(ndfi_raw, pixel_size, values, reference=reference,
+                         cloud=cloud, on_combination=on_combination,
+                         on_radius=on_radius, **sweep_kw)
+        # The results table (header from the first row).
+        table = out_dir / "sweep_results.csv"
+        with open(table, "w", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
             writer.writeheader()
             writer.writerows(rows)
-        summary["outputs"]["sweep_results"] = str(table)  # record the path
-        areas = [r["flood_area_m2"] for r in rows]  # flood area per combination
-        LOG.info("flood area across combinations: %.3f to %.3f km2 (median %.3f km2)", min(areas) / 1e6,
-                 max(areas) / 1e6, float(np.median(areas)) / 1e6)
-        if write_all:  # per-combination maps
+        summary["outputs"]["sweep_results"] = str(table)
+        # Range of flood areas across combinations.
+        areas = [r["flood_area_m2"] for r in rows]
+        LOG.info("flood area across combinations: %.3f to %.3f km2 (median "
+                 "%.3f km2)", min(areas) / 1e6, max(areas) / 1e6,
+                 float(np.median(areas)) / 1e6)
+        if write_all:
             LOG.info("wrote %d flood maps to %s", len(rows), out_dir / "maps")
-        if freq is not None:  # share of combinations that flag each pixel
-            share = np.where(np.isfinite(ndfi_raw), freq / np.float32(n_comb), np.nan)  # NaN outside the data
-            summary["outputs"]["flood_frequency"] = _write(out_dir, "flood_frequency.tif", transform, crs, share)
-            LOG.info("flagged in every combination: %.3f km2; in at least half: %.3f km2",
-                     np.count_nonzero(freq == n_comb) * pixel_size[0] * pixel_size[1] / 1e6,
-                     np.count_nonzero(freq * 2 >= n_comb) * pixel_size[0] * pixel_size[1] / 1e6)
+        if freq is not None:
+            # Share of combinations that flag each pixel; NaN outside the
+            # data.
+            share = np.where(np.isfinite(ndfi_raw), freq / np.float32(n_comb),
+                             np.nan)
+            summary["outputs"]["flood_frequency"] = _write_grid_raster(
+                out_dir, "flood_frequency.tif", transform, crs, share)
+            km2_per_px = pixel_size[0] * pixel_size[1] / 1e6
+            LOG.info("flagged in every combination: %.3f km2; in at least "
+                     "half: %.3f km2",
+                     np.count_nonzero(freq == n_comb) * km2_per_px,
+                     np.count_nonzero(freq * 2 >= n_comb) * km2_per_px)
 
-    # 8. best map and summary -------------------------------------------------------
-    with _Step(8, "Writing the best map and the run summary"):
-        best = best_row(rows, outs["select_by"]) if reference is not None else (rows[0] if n_comb == 1 else None)
-        summary["best"] = best  # record the chosen combination
-        if best is not None:  # describe the choice
-            LOG.info("best combination%s: %s -> flood area %.3f km2, threshold %.4f%s",
-                     f" by {outs['select_by']}" if reference is not None else "",
-                     ", ".join(f"{k}={best[k]:g}" for k in SWEEP_KEYS), best["flood_area_m2"] / 1e6,
-                     best["threshold"], "" if reference is None else
-                     "; " + ", ".join(f"{m} {best[m]:.1f}%" for m in ("Agr", "ToAgr", "precision", "F1")))
-        elif outs["write_maps"] == "best":  # cannot choose without a reference
-            warn("several combinations and no reference: no single 'best' map written; "
-                 "see flood_frequency.tif and sweep_results.csv, or set outputs.write_maps: all")
-        if best is not None and outs["write_maps"] in ("best", "all"):  # rerun the chosen combination
+    # ---- 8. Best map and summary ---------------------------------------
+    with _LoggedStep(8, "Writing the best map and the run summary"):
+        # With a reference, the best row by the chosen metric; without
+        # one, only a single-combination sweep has an obvious "best".
+        if reference is not None:
+            best = select_best_row(rows, outs["select_by"])
+        else:
+            best = rows[0] if n_comb == 1 else None
+        summary["best"] = best
+        if best is not None:
+            by_note = (f" by {outs['select_by']}"
+                       if reference is not None else "")
+            metrics_note = "" if reference is None else "; " + ", ".join(
+                f"{m} {best[m]:.1f}%"
+                for m in ("Agr", "ToAgr", "precision", "F1"))
+            LOG.info("best combination%s: %s -> flood area %.3f km2, "
+                     "threshold %.4f%s", by_note,
+                     ", ".join(f"{k}={best[k]:g}" for k in SWEEP_KEYS),
+                     best["flood_area_m2"] / 1e6, best["threshold"],
+                     metrics_note)
+        elif outs["write_maps"] == "best":
+            # Cannot choose without a reference.
+            warn("several combinations and no reference: no single 'best' "
+                 "map written; see flood_frequency.tif and "
+                 "sweep_results.csv, or set outputs.write_maps: all")
+        if best is not None and outs["write_maps"] in ("best", "all"):
 
             def keep_map(params, flood, fmap):
-                """Write the chosen flood map."""
-                summary["outputs"]["flood_map"] = _write(out_dir, f"flood_best_{_tag(params)}.tif", transform,
-                                                         crs, fmap, np.uint8, ndfi.MASKED)
+                """Write the chosen flood map.
 
-            run_sweep(ndfi_raw, pixel_size, {k: [best[k]] for k in SWEEP_KEYS}, on_combination=keep_map,
-                      log_progress=False, **sweep_kw)  # deterministic rerun of one combination
-        summary["runtime_s"] = round(time.time() - t_start, 1)  # total time
-        (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str))  # run record
-        for name, path in summary["outputs"].items():  # key outputs
+                Parameters
+                ----------
+                params : dict
+                    Parameters of the combination.
+                flood : numpy.ndarray of bool
+                    Final flood pixels (unused).
+                fmap : numpy.ndarray of uint8
+                    Coded flood map.
+                """
+                name = f"flood_best_{combination_tag(params)}.tif"
+                summary["outputs"]["flood_map"] = _write_grid_raster(
+                    out_dir, name, transform, crs, fmap, np.uint8,
+                    ndfi.MASKED)
+
+            # Deterministic rerun of one combination.
+            run_sweep(ndfi_raw, pixel_size,
+                      {k: [best[k]] for k in SWEEP_KEYS},
+                      on_combination=keep_map, log_progress=False,
+                      **sweep_kw)
+        # Total time and the run record.
+        summary["runtime_s"] = round(time.time() - t_start, 1)
+        (out_dir / "summary.json").write_text(
+            json.dumps(summary, indent=2, default=str))
+        for name, path in summary["outputs"].items():
             LOG.info("output %-16s %s", name, path)
-    LOG.info("finished in %s with %d warning(s)%s", _duration(time.time() - t_start), len(summary["warnings"]),
-             "" if not summary["warnings"] else " (listed in summary.json)")
+    n_warn = len(summary["warnings"])
+    LOG.info("finished in %s with %d warning(s)%s",
+             format_duration(time.time() - t_start), n_warn,
+             "" if not n_warn else " (listed in summary.json)")
     return summary
 
 
 def main(argv=None):
-    """Command-line entry point."""
-    parser = argparse.ArgumentParser(description="Capella NDFI flood mapping with parameter sweeps")
-    parser.add_argument("config", help="YAML configuration file")  # main input
-    parser.add_argument("--example", action="store_true", help="write an example configuration to CONFIG and exit")
-    parser.add_argument("-v", "--verbose", action="store_true", help="debug logging (e.g. every file written)")
-    args = parser.parse_args(argv)  # parse arguments
-    configure_console_logging(args.verbose)  # timestamped console output
-    if args.example:  # template requested
-        Path(args.config).write_text(EXAMPLE_CONFIG)  # write the template
+    """Run the workflow from the command line.
+
+    Parameters
+    ----------
+    argv : list of str, optional
+        Arguments (default: ``sys.argv[1:]``).
+
+    Returns
+    -------
+    int
+        Exit code 0.
+    """
+    parser = argparse.ArgumentParser(
+        description="Capella NDFI flood mapping with parameter sweeps")
+    parser.add_argument("config", help="YAML configuration file")
+    parser.add_argument("--example", action="store_true",
+                        help="write an example configuration to CONFIG and "
+                             "exit")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="debug logging (e.g. every file written)")
+    args = parser.parse_args(argv)
+    # Timestamped console output.
+    configure_console_logging(args.verbose)
+    # Template requested: write it and stop.
+    if args.example:
+        Path(args.config).write_text(EXAMPLE_CONFIG)
         LOG.info("wrote example configuration to %s", args.config)
         return 0
-    run_workflow(args.config)  # run the pipeline (it logs its own results)
+    # Run the pipeline (it logs its own results).
+    run_workflow(args.config)
     return 0
 
 

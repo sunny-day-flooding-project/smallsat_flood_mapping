@@ -1,6 +1,18 @@
 """Agreement between SAR flood maps and a reference (Hamidi et al., 2023).
 
-* :func:`mndwi`: equation (5), ``(green - SWIR) / (green + SWIR)``.
+Where this fits
+---------------
+Optional. When the workflow configuration names a reference flood map
+(``reference.mask`` or ``reference.mndwi``), every combination of the
+sweep is scored against it with :func:`agreement_metrics`, and the best
+one is written as ``flood_best_<params>.tif``. Without a reference, use
+:mod:`capella_flood.overlap` to score the maps against field observations
+instead.
+
+Contents
+--------
+* :func:`compute_mndwi`: equation (5), ``(green - SWIR) / (green +
+  SWIR)``.
 * :func:`reference_from_mndwi`: optical flood map (MNDWI > 0.4, clouds
   removed, small regions dropped), as in the authors' calibration script.
 * :func:`agreement_metrics`: equations (6)-(8) plus precision and F1.
@@ -11,17 +23,21 @@ agreement" ToAgr = B / (O + Src - B), is the intersection over union (IoU)
 of the cloud-free SAR and reference flood areas.
 """
 
-from __future__ import annotations  # postpone annotation evaluation
+# Postpone evaluation of type annotations.
+from __future__ import annotations
 
-import numpy as np  # array maths
+# Array maths.
+import numpy as np
 
-from . import ndfi  # minimum mapping unit
+# Minimum mapping unit (remove_small_regions).
+from . import ndfi
 
-METRICS = ("Agr", "ToAgr", "precision", "F1", "UndCldFld")  # metrics usable for ranking
+# Metrics that can rank the sweep (outputs.select_by).
+METRICS = ("Agr", "ToAgr", "precision", "F1", "UndCldFld")
 
 
-def mndwi(green, swir):
-    """Modified normalized difference water index, equation (5).
+def compute_mndwi(green, swir):
+    """Compute the modified normalized difference water index, eq. (5).
 
     Parameters
     ----------
@@ -36,22 +52,27 @@ def mndwi(green, swir):
 
     References
     ----------
-    .. [1] Xu, H. (2006). Modification of normalised difference water index (NDWI) to enhance
-           open water features in remotely sensed imagery. Int. J. Remote Sens. 27(14),
-           3025-3033
-    .. [2] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H., Moradkhani, H. (2023). Fast flood
-           extent monitoring with SAR change detection using Google Earth Engine. IEEE Trans.
-           Geosci. Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097 (eq. 5)
+    .. [1] Xu, H. (2006). Modification of normalised difference water index
+           (NDWI) to enhance open water features in remotely sensed
+           imagery. Int. J. Remote Sens. 27(14), 3025-3033
+    .. [2] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H.,
+           Moradkhani, H. (2023). Fast flood extent monitoring with SAR
+           change detection using Google Earth Engine. IEEE Trans. Geosci.
+           Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097 (eq. 5)
     """
-    g, s = np.asarray(green, np.float64), np.asarray(swir, np.float64)  # reflectances
-    with np.errstate(divide="ignore", invalid="ignore"):  # zero sums become NaN
-        out = (g - s) / (g + s)  # normalized difference
-    out[~np.isfinite(out)] = np.nan  # undefined values
+    # Reflectances in float64.
+    g = np.asarray(green, np.float64)
+    s = np.asarray(swir, np.float64)
+    # Normalized difference; zero sums give inf / NaN, cleaned below.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = (g - s) / (g + s)
+    out[~np.isfinite(out)] = np.nan
     return out.astype(np.float32)
 
 
-def reference_from_mndwi(mndwi_values, threshold=0.4, cloud=None, min_pixels=25):
-    """Optical water map from MNDWI.
+def reference_from_mndwi(mndwi_values, threshold=0.4, cloud=None,
+                         min_pixels=25):
+    """Build an optical water map from MNDWI.
 
     Permanent water is *not* removed here; the sweep removes it with the
     same water mask as the SAR map it is compared with.
@@ -72,16 +93,20 @@ def reference_from_mndwi(mndwi_values, threshold=0.4, cloud=None, min_pixels=25)
     numpy.ndarray of bool
         Optical water pixels.
     """
-    m = np.asarray(mndwi_values, np.float32)  # MNDWI values
-    with np.errstate(invalid="ignore"):  # NaN compares False
-        water = m > threshold  # water by MNDWI
-    if cloud is not None:  # clouded pixels carry no optical information
+    m = np.asarray(mndwi_values, np.float32)
+    # Water by MNDWI (NaN compares False).
+    with np.errstate(invalid="ignore"):
+        water = m > threshold
+    # Clouded pixels carry no optical information.
+    if cloud is not None:
         water &= ~np.asarray(cloud, bool)
-    return ndfi.remove_small_regions(water, min_pixels)  # minimum mapping unit
+    # Minimum mapping unit.
+    return ndfi.remove_small_regions(water, min_pixels)
 
 
-def agreement_metrics(sar_flood, ref_flood, cloud=None, valid=None, pixel_area=1.0):
-    """Agreement between SAR and reference flood maps.
+def agreement_metrics(sar_flood, ref_flood, cloud=None, valid=None,
+                      pixel_area=1.0):
+    """Measure the agreement between SAR and reference flood maps.
 
     Parameters
     ----------
@@ -90,7 +115,8 @@ def agreement_metrics(sar_flood, ref_flood, cloud=None, valid=None, pixel_area=1
     cloud : array_like of bool, optional
         Pixels where the reference is blind (clouds).
     valid : array_like of bool, optional
-        Pixels to evaluate (e.g. not masked in the SAR map); defaults to all.
+        Pixels to evaluate (e.g. not masked in the SAR map); defaults to
+        all.
     pixel_area : float, default 1.0
         Area of one pixel (m^2) used for the reported areas.
 
@@ -99,30 +125,64 @@ def agreement_metrics(sar_flood, ref_flood, cloud=None, valid=None, pixel_area=1
     dict
         Areas ``S`` (SAR flood), ``Src`` (SAR flood outside clouds), ``O``
         (reference flood), ``B`` (intersection) and percentages
-        ``Agr = B / O`` (6, recall), ``ToAgr = B / (O + Src - B)`` (7, IoU),
-        ``UndCldFld = (S - Src) / S`` (8), ``precision = B / Src`` and
-        ``F1``. Percentages are NaN when their denominator is zero.
+        ``Agr = B / O`` (6, recall), ``ToAgr = B / (O + Src - B)`` (7,
+        IoU), ``UndCldFld = (S - Src) / S`` (8), ``precision = B / Src``
+        and ``F1``. Percentages are NaN when their denominator is zero.
 
     References
     ----------
-    .. [1] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H., Moradkhani, H. (2023). Fast flood
-           extent monitoring with SAR change detection using Google Earth Engine. IEEE Trans.
-           Geosci. Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097 (eqs. 6-8)
+    .. [1] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H.,
+           Moradkhani, H. (2023). Fast flood extent monitoring with SAR
+           change detection using Google Earth Engine. IEEE Trans. Geosci.
+           Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097
+           (eqs. 6-8)
     """
-    sar = np.asarray(sar_flood, bool)  # SAR flood map
-    ref = np.asarray(ref_flood, bool)  # reference flood map
-    v = np.ones(sar.shape, bool) if valid is None else np.asarray(valid, bool)  # evaluation domain
-    clear = v if cloud is None else (v & ~np.asarray(cloud, bool))  # cloud-free evaluation domain
-    s = int(np.count_nonzero(sar & v))  # S: all SAR flood pixels
-    src = int(np.count_nonzero(sar & clear))  # Src: SAR flood outside clouds
-    o = int(np.count_nonzero(ref & clear))  # O: reference flood (cloud-free)
-    b = int(np.count_nonzero(sar & ref & clear))  # B: intersection
-    pct = lambda num, den: float(100.0 * num / den) if den > 0 else float("nan")  # safe percentage
+    # The two maps as booleans.
+    sar = np.asarray(sar_flood, bool)
+    ref = np.asarray(ref_flood, bool)
+    # Evaluation domain (all pixels by default) ...
+    if valid is None:
+        v = np.ones(sar.shape, bool)
+    else:
+        v = np.asarray(valid, bool)
+    # ... and its cloud-free part.
+    clear = v if cloud is None else (v & ~np.asarray(cloud, bool))
+    # S: all SAR flood pixels.
+    s = int(np.count_nonzero(sar & v))
+    # Src: SAR flood outside clouds.
+    src = int(np.count_nonzero(sar & clear))
+    # O: reference flood (cloud-free).
+    o = int(np.count_nonzero(ref & clear))
+    # B: intersection.
+    b = int(np.count_nonzero(sar & ref & clear))
+
+    def pct(num, den):
+        """Return a percentage, NaN for a zero denominator.
+
+        Parameters
+        ----------
+        num, den : int
+            Numerator and denominator.
+
+        Returns
+        -------
+        float
+            ``100 * num / den`` or NaN.
+        """
+        return float(100.0 * num / den) if den > 0 else float("nan")
+
     return dict(
-        S=s * pixel_area, Src=src * pixel_area, O=o * pixel_area, B=b * pixel_area,  # areas
-        Agr=pct(b, o),  # equation (6)
-        ToAgr=pct(b, o + src - b),  # equation (7)
-        UndCldFld=pct(s - src, s),  # equation (8)
-        precision=pct(b, src),  # share of cloud-free SAR flood that is confirmed
-        F1=pct(2 * b, o + src),  # harmonic mean of precision and Agr
+        # Areas.
+        S=s * pixel_area, Src=src * pixel_area, O=o * pixel_area,
+        B=b * pixel_area,
+        # Equation (6): share of the reference flood the SAR map found.
+        Agr=pct(b, o),
+        # Equation (7): intersection over union.
+        ToAgr=pct(b, o + src - b),
+        # Equation (8): share of SAR flood hidden under clouds.
+        UndCldFld=pct(s - src, s),
+        # Share of cloud-free SAR flood that the reference confirms.
+        precision=pct(b, src),
+        # Harmonic mean of precision and Agr.
+        F1=pct(2 * b, o + src),
     )

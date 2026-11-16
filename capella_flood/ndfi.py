@@ -1,7 +1,13 @@
 """NDFI change detection and flood-map post-processing.
 
-Python port of the NDFI branch of the Hamidi et al. (2023) Google Earth
-Engine script:
+Where this fits
+---------------
+This module holds the image maths of the method. The workflow
+(:mod:`capella_flood.workflow`) calls these functions in order; nothing
+here reads or writes files.
+
+It is a Python port of the NDFI branch of the Hamidi et al. (2023) Google
+Earth Engine script:
 
 1. Composite the reference scans (mean) and the flood scans (min).
 2. NDFI, equation (1): ``(|mean_before| - |min_after|) /
@@ -10,18 +16,19 @@ Engine script:
    radius 50 m in the original code).
 4. Min-max rescale to ``[0, 1]`` (GEE ``unitScale``).
 5. Threshold at ``mean - k * std`` (equation 4).
-6. Remove permanent water (a vector-based mask here; JRC >= 4 months in GEE) and slopes >= 5
-   degrees, then drop flood regions smaller than the minimum mapping unit
-   (GEE ``connectedPixelCount().gte(25)``, 8-connected).
+6. Remove permanent water (a vector-based mask here; JRC >= 4 months in
+   GEE) and slopes >= 5 degrees, then drop flood regions smaller than the
+   minimum mapping unit (GEE ``connectedPixelCount().gte(25)``,
+   8-connected).
 
 Sign convention
 ---------------
 The GEE script works on backscatter in **dB** and takes absolute values
 (``mode="db_abs"``): flooded pixels then have *low* NDFI. On linear
 intensity (``mode="linear"``, Cian et al. 2018) flooded pixels have *high*
-NDFI. :data:`FLOOD_DIRECTION` encodes both. ``abs`` of dB is only monotonic
-for negative dB; :func:`positive_db_fraction` reports how many pixels are at
-or above 0 dB (bright X-band urban returns).
+NDFI. :data:`FLOOD_DIRECTION` encodes both. ``abs`` of dB is only
+monotonic for negative dB; :func:`positive_db_fraction` reports how many
+pixels are at or above 0 dB (bright X-band urban returns).
 
 Min-max rescaling and ``mean - k std`` thresholding commute: any affine
 rescaling selects the same flood pixels for the same ``k``. Rescaling only
@@ -31,23 +38,30 @@ Flood-map codes: ``0`` dry land, ``1`` flood, ``2`` permanent water,
 ``255`` masked (no data or too steep).
 """
 
-from __future__ import annotations  # postpone annotation evaluation
+# Postpone evaluation of type annotations.
+from __future__ import annotations
 
-import math  # ceil for pixel counts
+# ceil for pixel counts.
+import math
 
-import numpy as np  # array maths
-from scipy import ndimage, signal  # focal filtering and connected components
+# Array maths.
+import numpy as np
+# Focal filtering (ndimage, signal) and connected components (ndimage).
+from scipy import ndimage, signal
 
-MODES = ("db_abs", "linear")  # supported input domains
-FLOOD_DIRECTION = {"db_abs": "low", "linear": "high"}  # flooded side of the threshold
-DRY, FLOOD, PERMANENT_WATER, MASKED = 0, 1, 2, 255  # flood-map class codes
+# Supported NDFI input domains.
+MODES = ("db_abs", "linear")
+# On which side of the threshold flooded pixels lie, per mode.
+FLOOD_DIRECTION = {"db_abs": "low", "linear": "high"}
+# Flood-map class codes written to every map.
+DRY, FLOOD, PERMANENT_WATER, MASKED = 0, 1, 2, 255
 
 
 # --------------------------------------------------------------------------
 # Composites and index
 # --------------------------------------------------------------------------
-class Composite:
-    """Running NaN-aware temporal mean or minimum (GEE ``mean()`` / ``min()``).
+class TemporalComposite:
+    """Running NaN-aware temporal mean or minimum (GEE ``mean()``/``min()``).
 
     Images are added one at a time, so only the running result is held in
     memory, never the whole stack.
@@ -56,40 +70,88 @@ class Composite:
     ----------
     reducer : {"mean", "min"}
         Temporal reducer.
+
+    Attributes
+    ----------
+    reducer : str
+        The chosen reducer.
     """
 
     def __init__(self, reducer):
-        if reducer not in ("mean", "min"):  # validate the reducer
+        """Create an empty composite.
+
+        Parameters
+        ----------
+        reducer : {"mean", "min"}
+            Temporal reducer.
+
+        Raises
+        ------
+        ValueError
+            If ``reducer`` is not "mean" or "min".
+        """
+        # Validate the reducer.
+        if reducer not in ("mean", "min"):
             raise ValueError("reducer must be 'mean' or 'min'")
-        self.reducer = reducer  # chosen reducer
-        self._acc = None  # running sum (mean) or minimum (min)
-        self._count = None  # valid observations per pixel (mean only)
+        self.reducer = reducer
+        # Running sum (mean) or running minimum (min).
+        self._acc = None
+        # Valid observations per pixel (mean only).
+        self._count = None
 
     def add(self, image):
-        """Add one co-registered image (NaN = no data)."""
-        img = np.asarray(image, dtype=np.float32)  # float32 working copy
-        valid = np.isfinite(img)  # observed pixels
-        if self.reducer == "min":  # NaN-ignoring running minimum
-            self._acc = img.copy() if self._acc is None else np.fmin(self._acc, img)
+        """Add one co-registered image to the composite.
+
+        Parameters
+        ----------
+        image : array_like
+            Image on the analysis grid; NaN marks no data.
+        """
+        # float32 working copy and its observed pixels.
+        img = np.asarray(image, dtype=np.float32)
+        valid = np.isfinite(img)
+        if self.reducer == "min":
+            # fmin ignores NaN: a pixel takes the smallest observed value.
+            if self._acc is None:
+                self._acc = img.copy()
+            else:
+                self._acc = np.fmin(self._acc, img)
             return
-        if self._acc is None:  # first image initializes the accumulators
-            self._acc = np.zeros(img.shape, dtype=np.float64)  # float64 sum avoids drift
-            self._count = np.zeros(img.shape, dtype=np.uint16)  # observation counts
-        self._acc += np.where(valid, img, 0.0)  # add valid values
-        self._count += valid  # count them
+        # The first image initializes the accumulators: a float64 sum
+        # (avoids drift) and a per-pixel observation count.
+        if self._acc is None:
+            self._acc = np.zeros(img.shape, dtype=np.float64)
+            self._count = np.zeros(img.shape, dtype=np.uint16)
+        # Add valid values and count them.
+        self._acc += np.where(valid, img, 0.0)
+        self._count += valid
 
     def result(self):
-        """Composite image as float32, NaN where no image had data."""
-        if self._acc is None:  # nothing added
+        """Return the composite image.
+
+        Returns
+        -------
+        numpy.ndarray of float32
+            Composite, NaN where no image had data.
+
+        Raises
+        ------
+        ValueError
+            If no image was added.
+        """
+        # Nothing added yet.
+        if self._acc is None:
             raise ValueError("no images were added")
-        if self.reducer == "min":  # running minimum is the result
+        # The running minimum is the result.
+        if self.reducer == "min":
             return self._acc.astype(np.float32)
-        with np.errstate(invalid="ignore", divide="ignore"):  # 0 / 0 -> NaN where unobserved
+        # Mean = sum / count; 0 / 0 gives NaN where nothing was observed.
+        with np.errstate(invalid="ignore", divide="ignore"):
             return (self._acc / self._count).astype(np.float32)
 
 
 def compute_ndfi(mean_before, min_after, mode="db_abs"):
-    """Normalized difference flood index, equation (1).
+    """Compute the normalized difference flood index, equation (1).
 
     Parameters
     ----------
@@ -104,39 +166,52 @@ def compute_ndfi(mean_before, min_after, mode="db_abs"):
     numpy.ndarray of float32
         NDFI; NaN where undefined.
 
+    Raises
+    ------
+    ValueError
+        If ``mode`` is unknown.
+
     References
     ----------
-    .. [1] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H., Moradkhani, H. (2023). Fast flood
-           extent monitoring with SAR change detection using Google Earth Engine. IEEE Trans.
-           Geosci. Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097 (eq. 1 and the GEE code: |dB| form)
-    .. [2] Cian, F., Marconcini, M., Ceccato, P. (2018). Normalized Difference Flood Index for rapid
-           flood mapping: taking advantage of EO big data. Remote Sens. Environ. 209, 712-730
-           (linear form)
+    .. [1] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H.,
+           Moradkhani, H. (2023). Fast flood extent monitoring with SAR
+           change detection using Google Earth Engine. IEEE Trans. Geosci.
+           Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097 (eq. 1
+           and the GEE code: |dB| form)
+    .. [2] Cian, F., Marconcini, M., Ceccato, P. (2018). Normalized
+           Difference Flood Index for rapid flood mapping: taking advantage
+           of EO big data. Remote Sens. Environ. 209, 712-730 (linear form)
     """
-    if mode not in MODES:  # validate the mode
+    # Validate the mode.
+    if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
-    mb = np.asarray(mean_before, dtype=np.float32)  # reference composite
-    ma = np.asarray(min_after, dtype=np.float32)  # flood composite
-    if mode == "db_abs":  # GEE: .abs() on dB images
+    # Reference and flood composites as float32.
+    mb = np.asarray(mean_before, dtype=np.float32)
+    ma = np.asarray(min_after, dtype=np.float32)
+    # GEE applies .abs() to the dB images.
+    if mode == "db_abs":
         mb, ma = np.abs(mb), np.abs(ma)
-    with np.errstate(divide="ignore", invalid="ignore"):  # zero denominators become NaN below
-        out = (mb - ma) / (mb + ma)  # equation (1)
-    out[~np.isfinite(out)] = np.nan  # mark undefined values
+    # Equation (1); zero denominators give inf / NaN, cleaned below.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = (mb - ma) / (mb + ma)
+    # Mark every undefined value as NaN.
+    out[~np.isfinite(out)] = np.nan
     return out
 
 
-def radiometric_offset(pre_db, post_db, stable=None, method="mode", bin_db=0.05, smooth_db=0.25,
-                       max_samples=5_000_000):
-    """Global backscatter offset (dB) between the flood and reference composites.
+def estimate_radiometric_offset(pre_db, post_db, stable=None, method="mode",
+                                bin_db=0.05, smooth_db=0.25,
+                                max_samples=5_000_000):
+    """Estimate the global backscatter offset (dB) between two composites.
 
     Relative radiometric normalization: the scene-wide difference
     ``post_dB - pre_dB`` over *stable* pixels (both scans valid, not
-    permanent water) measures differences in calibration, incidence angle or
-    season that are not flooding. ``method="mode"`` takes the peak of the
-    smoothed difference histogram, which unchanged pixels dominate even when
-    a large share of the scene is flooded (flooding only adds a tail of
-    strongly negative differences); ``"median"`` is the simpler alternative
-    and is biased when much of the scene changed.
+    permanent water) measures differences in calibration, incidence angle
+    or season that are not flooding. ``method="mode"`` takes the peak of
+    the smoothed difference histogram, which unchanged pixels dominate even
+    when a large share of the scene is flooded (flooding only adds a tail
+    of strongly negative differences); ``"median"`` is the simpler
+    alternative and is biased when much of the scene changed.
 
     Parameters
     ----------
@@ -160,69 +235,108 @@ def radiometric_offset(pre_db, post_db, stable=None, method="mode", bin_db=0.05,
         ``offset_db``, ``median_db``, ``mode_db``, ``p05_db``, ``p95_db``
         and ``n_pixels`` (or ``reason`` when no estimate was possible).
 
+    Raises
+    ------
+    ValueError
+        If ``method`` is unknown.
+
     Notes
     -----
-    The references establish normalizing backscatter to a common reference before
-    comparing acquisitions; the specific estimator here (histogram mode of the
-    difference over stable pixels, removed as one scene-wide offset) is this
-    package's design choice.
+    The references establish normalizing backscatter to a common
+    reference before comparing acquisitions; the specific estimator here
+    (histogram mode of the difference over stable pixels, removed as one
+    scene-wide offset) is this package's design choice.
 
     References
     ----------
-    .. [1] Mladenova, I. E., Jackson, T. J., Bindlish, R., Hensley, S. (2013). Incidence angle
-           normalization of radar backscatter data. IEEE Trans. Geosci. Remote Sens. 51(3),
-           1791-1804. doi:10.1109/TGRS.2012.2205264 (cosine vs histogram-matching normalization)
-    .. [2] Ye, N., Walker, J. P., Rudiger, C. (2015). A cumulative distribution function method for
-           normalizing variable-angle microwave observations. IEEE Trans. Geosci. Remote Sens. 53,
+    .. [1] Mladenova, I. E., Jackson, T. J., Bindlish, R., Hensley, S.
+           (2013). Incidence angle normalization of radar backscatter data.
+           IEEE Trans. Geosci. Remote Sens. 51(3), 1791-1804.
+           doi:10.1109/TGRS.2012.2205264 (cosine vs histogram-matching
+           normalization)
+    .. [2] Ye, N., Walker, J. P., Rudiger, C. (2015). A cumulative
+           distribution function method for normalizing variable-angle
+           microwave observations. IEEE Trans. Geosci. Remote Sens. 53,
            3906-3916. doi:10.1109/TGRS.2014.2387574
-    .. [3] Bauer-Marschallinger, B. et al. (2021). The normalised Sentinel-1 Global Backscatter Model,
-           mapping Earth's land surface with C-band microwaves. Sci. Data 8, 277.
+    .. [3] Bauer-Marschallinger, B. et al. (2021). The normalised
+           Sentinel-1 Global Backscatter Model, mapping Earth's land
+           surface with C-band microwaves. Sci. Data 8, 277.
            doi:10.1038/s41597-021-01059-7
-    .. [4] Amitrano, D., Di Martino, G., Di Simone, A., Imperatore, P. (2024). Flood detection with SAR:
-           a review of techniques and datasets. Remote Sens. 16(4), 656 (radiometric calibration as
+    .. [4] Amitrano, D., Di Martino, G., Di Simone, A., Imperatore, P.
+           (2024). Flood detection with SAR: a review of techniques and
+           datasets. Remote Sens. 16(4), 656 (radiometric calibration as
            required pre-processing)
     """
-    if method not in ("mode", "median"):  # validate the estimator
+    # Validate the estimator.
+    if method not in ("mode", "median"):
         raise ValueError("method must be 'mode' or 'median'")
-    a, b = np.asarray(pre_db, np.float32), np.asarray(post_db, np.float32)  # composites
-    ok = np.isfinite(a) & np.isfinite(b)  # both scans valid
-    if stable is not None:  # e.g. exclude permanent water
+    # Composites as float32.
+    a = np.asarray(pre_db, np.float32)
+    b = np.asarray(post_db, np.float32)
+    # Pixels where both scans are valid, optionally restricted further.
+    ok = np.isfinite(a) & np.isfinite(b)
+    if stable is not None:
         ok &= np.asarray(stable, bool)
-    d = (b[ok] - a[ok]).astype(np.float64)  # per-pixel dB difference
-    if d.size < 1000:  # too few pixels for a robust estimate
+    # Per-pixel dB difference of the usable pixels.
+    d = (b[ok] - a[ok]).astype(np.float64)
+    # Too few pixels for a robust estimate.
+    if d.size < 1000:
         return None, dict(reason=f"only {d.size} stable pixels")
-    d = d[:: max(1, d.size // max_samples)]  # regular subsample keeps the distribution
-    lo, hi = np.percentile(d, [1, 99])  # robust histogram range
-    lo, hi = lo - 4 * smooth_db, hi + 4 * smooth_db  # margin: no edge effects from smoothing, never a zero range
-    hist, edges = np.histogram(d, bins=int(np.ceil((hi - lo) / bin_db)), range=(lo, hi))  # counts
-    smooth = ndimage.gaussian_filter1d(hist.astype(np.float64), smooth_db / bin_db)  # suppress bin noise
-    peak = int(np.argmax(smooth))  # most frequent difference
-    mode = float(0.5 * (edges[peak] + edges[peak + 1]))  # bin centre
-    median = float(np.median(d))  # robust centre
-    info = dict(median_db=median, mode_db=mode, p05_db=float(np.percentile(d, 5)),
-                p95_db=float(np.percentile(d, 95)), n_pixels=int(ok.sum()))
-    info["offset_db"] = mode if method == "mode" else median  # chosen estimate
+    # A regular subsample keeps the distribution and bounds the cost.
+    d = d[::max(1, d.size // max_samples)]
+    # Robust histogram range, with a margin so smoothing has no edge
+    # effects and the range is never zero.
+    lo, hi = np.percentile(d, [1, 99])
+    lo, hi = lo - 4 * smooth_db, hi + 4 * smooth_db
+    n_bins = int(np.ceil((hi - lo) / bin_db))
+    hist, edges = np.histogram(d, bins=n_bins, range=(lo, hi))
+    # Gaussian smoothing suppresses bin-to-bin noise.
+    smooth = ndimage.gaussian_filter1d(hist.astype(np.float64),
+                                       smooth_db / bin_db)
+    # The most frequent difference: centre of the highest bin.
+    peak = int(np.argmax(smooth))
+    mode = float(0.5 * (edges[peak] + edges[peak + 1]))
+    # The median, for comparison and for method="median".
+    median = float(np.median(d))
+    info = dict(median_db=median, mode_db=mode,
+                p05_db=float(np.percentile(d, 5)),
+                p95_db=float(np.percentile(d, 95)),
+                n_pixels=int(ok.sum()))
+    # The chosen estimate.
+    info["offset_db"] = mode if method == "mode" else median
     return info["offset_db"], info
 
 
 def positive_db_fraction(db_image):
-    """Fraction of valid pixels at or above 0 dB.
+    """Return the fraction of valid pixels at or above 0 dB.
 
     ``abs()`` folds +x dB onto -x dB, so these pixels are mapped
     inconsistently in ``db_abs`` mode.
+
+    Parameters
+    ----------
+    db_image : array_like
+        Image in dB (NaN = no data).
+
+    Returns
+    -------
+    float
+        Fraction in ``[0, 1]``; 0 when there are no valid pixels.
     """
-    d = np.asarray(db_image)  # dB values
-    n_valid = int(np.count_nonzero(np.isfinite(d)))  # valid pixels
-    with np.errstate(invalid="ignore"):  # NaN compares False
-        n_pos = int(np.count_nonzero(d >= 0))  # pixels at or above 0 dB
+    d = np.asarray(db_image)
+    # Number of valid pixels.
+    n_valid = int(np.count_nonzero(np.isfinite(d)))
+    # Pixels at or above 0 dB (NaN compares False).
+    with np.errstate(invalid="ignore"):
+        n_pos = int(np.count_nonzero(d >= 0))
     return n_pos / n_valid if n_valid else 0.0
 
 
 # --------------------------------------------------------------------------
 # Smoothing, rescaling and thresholding
 # --------------------------------------------------------------------------
-def circular_kernel(radius_m, pixel_size):
-    """Disc kernel (GEE ``kernelType: 'circle'``, ``units: 'meters'``).
+def make_circular_kernel(radius_m, pixel_size):
+    """Build a disc kernel (GEE ``kernelType: 'circle'``, ``'meters'``).
 
     Parameters
     ----------
@@ -236,18 +350,26 @@ def circular_kernel(radius_m, pixel_size):
     numpy.ndarray of float32
         1 inside the disc (centre distance <= radius), 0 outside.
     """
-    dx, dy = (abs(float(v)) for v in pixel_size)  # pixel size
-    rx, ry = int(np.floor(radius_m / dx + 1e-9)), int(np.floor(radius_m / dy + 1e-9))  # half-widths in pixels
-    yy, xx = np.meshgrid(np.arange(-ry, ry + 1) * dy, np.arange(-rx, rx + 1) * dx, indexing="ij")  # offsets in metres
-    return (xx ** 2 + yy ** 2 <= radius_m ** 2 * (1 + 1e-9)).astype(np.float32)  # disc membership
+    # Absolute pixel size.
+    dx, dy = (abs(float(v)) for v in pixel_size)
+    # Half-widths of the kernel in pixels.
+    rx = int(np.floor(radius_m / dx + 1e-9))
+    ry = int(np.floor(radius_m / dy + 1e-9))
+    # Offsets of every kernel cell from the centre, in metres.
+    yy, xx = np.meshgrid(np.arange(-ry, ry + 1) * dy,
+                         np.arange(-rx, rx + 1) * dx, indexing="ij")
+    # Cells within the radius (with a tiny tolerance for round-off).
+    inside = xx ** 2 + yy ** 2 <= radius_m ** 2 * (1 + 1e-9)
+    return inside.astype(np.float32)
 
 
 def focal_mean(image, radius_m, pixel_size):
-    """Circular focal mean that ignores NaN pixels.
+    """Smooth an image with a circular focal mean that ignores NaN pixels.
 
     Equivalent to GEE ``focal_mean({radius, kernelType: 'circle', units:
-    'meters'})`` for valid pixels; output stays NaN where the input is NaN.
-    A radius of 0 (or smaller than one pixel) returns the input unchanged.
+    'meters'})`` for valid pixels; output stays NaN where the input is
+    NaN. A radius of 0 (or smaller than one pixel) returns the input
+    unchanged.
 
     Parameters
     ----------
@@ -265,28 +387,47 @@ def focal_mean(image, radius_m, pixel_size):
 
     References
     ----------
-    .. [1] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H., Moradkhani, H. (2023). Fast flood
-           extent monitoring with SAR change detection using Google Earth Engine. IEEE Trans.
-           Geosci. Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097 (GEE ``focal_mean``, 50 m circle, applied to the index)
+    .. [1] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H.,
+           Moradkhani, H. (2023). Fast flood extent monitoring with SAR
+           change detection using Google Earth Engine. IEEE Trans. Geosci.
+           Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097 (GEE
+           ``focal_mean``, 50 m circle, applied to the index)
     """
-    img = np.asarray(image, dtype=np.float32)  # float32 keeps large Capella grids in memory
-    k = circular_kernel(radius_m, pixel_size) if radius_m else np.ones((1, 1), np.float32)  # disc kernel
-    if k.size == 1:  # no neighbours: nothing to smooth
+    # float32 keeps large Capella grids in memory.
+    img = np.asarray(image, dtype=np.float32)
+    # Disc kernel; a 1x1 kernel for radius 0.
+    if radius_m:
+        kernel = make_circular_kernel(radius_m, pixel_size)
+    else:
+        kernel = np.ones((1, 1), np.float32)
+    # A single-cell kernel has no neighbours: nothing to smooth.
+    if kernel.size == 1:
         return img.copy()
-    valid = np.isfinite(img)  # usable pixels
-    data = np.where(valid, img, np.float32(0))  # zero-fill missing pixels
-    if k.size <= 225:  # small kernel: exact direct correlation
-        num = ndimage.correlate(data, k, mode="constant", cval=0.0)  # weighted sums
-        den = ndimage.correlate(valid.astype(np.float32), k, mode="constant", cval=0.0)  # valid counts
-    else:  # large kernel (fine Capella pixels): overlap-add FFT convolution
-        num = signal.oaconvolve(data, k, mode="same")  # symmetric kernel: convolution == correlation
-        den = signal.oaconvolve(valid.astype(np.float32), k, mode="same")  # valid counts (with FFT round-off)
-    ok = valid & (den > 0.5)  # counts are integers, so 0.5 separates "none" from "some"
-    return np.where(ok, num / np.maximum(den, 1e-12), np.nan).astype(np.float32)  # normalized mean
+    # Normalized convolution: smooth the zero-filled image and the
+    # validity mask, then divide, so NaN pixels do not count.
+    valid = np.isfinite(img)
+    data = np.where(valid, img, np.float32(0))
+    if kernel.size <= 225:
+        # Small kernel: exact direct correlation.
+        num = ndimage.correlate(data, kernel, mode="constant", cval=0.0)
+        den = ndimage.correlate(valid.astype(np.float32), kernel,
+                                mode="constant", cval=0.0)
+    else:
+        # Large kernel (fine Capella pixels): overlap-add FFT
+        # convolution. The kernel is symmetric, so convolution equals
+        # correlation.
+        num = signal.oaconvolve(data, kernel, mode="same")
+        den = signal.oaconvolve(valid.astype(np.float32), kernel,
+                                mode="same")
+    # Counts are integers (up to FFT round-off), so 0.5 separates "no
+    # valid neighbour" from "some".
+    ok = valid & (den > 0.5)
+    return np.where(ok, num / np.maximum(den, 1e-12),
+                    np.nan).astype(np.float32)
 
 
 def minmax_normalize(image, percentiles=None):
-    """Rescale to ``[0, 1]`` (GEE ``unitScale(min, max)``).
+    """Rescale an image to ``[0, 1]`` (GEE ``unitScale(min, max)``).
 
     Parameters
     ----------
@@ -294,7 +435,8 @@ def minmax_normalize(image, percentiles=None):
         Image with NaN for missing data.
     percentiles : tuple of float, optional
         Use these percentiles instead of the strict min / max (robustness
-        extension; the GEE code uses min / max). Values outside are clipped.
+        extension; the GEE code uses min / max). Values outside are
+        clipped.
 
     Returns
     -------
@@ -303,55 +445,118 @@ def minmax_normalize(image, percentiles=None):
     lo, hi : float
         Values mapped to 0 and 1.
 
+    Raises
+    ------
+    ValueError
+        If the image has no valid pixels.
+
     References
     ----------
-    .. [1] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H., Moradkhani, H. (2023). Fast flood
-           extent monitoring with SAR change detection using Google Earth Engine. IEEE Trans.
-           Geosci. Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097 (GEE ``unitScale``)
+    .. [1] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H.,
+           Moradkhani, H. (2023). Fast flood extent monitoring with SAR
+           change detection using Google Earth Engine. IEEE Trans. Geosci.
+           Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097 (GEE
+           ``unitScale``)
     """
-    img = np.asarray(image, dtype=np.float32)  # compact working copy
-    finite = img[np.isfinite(img)]  # valid values
-    if finite.size == 0:  # nothing to scale
+    # Compact working copy and its valid values.
+    img = np.asarray(image, dtype=np.float32)
+    finite = img[np.isfinite(img)]
+    if finite.size == 0:
         raise ValueError("image has no valid pixels")
-    lo, hi = (finite.min(), finite.max()) if percentiles is None else np.percentile(finite, percentiles)  # range
-    span = hi - lo if hi > lo else 1.0  # avoid division by zero for flat images
-    norm = (img - np.float32(lo)) / np.float32(span)  # unitScale
-    if percentiles is not None:  # robust variant clips the tails
+    # Range: strict min / max, or the requested percentiles.
+    if percentiles is None:
+        lo, hi = finite.min(), finite.max()
+    else:
+        lo, hi = np.percentile(finite, percentiles)
+    # Avoid division by zero for flat images.
+    span = hi - lo if hi > lo else 1.0
+    # unitScale.
+    norm = (img - np.float32(lo)) / np.float32(span)
+    # The robust variant clips the tails.
+    if percentiles is not None:
         norm = np.clip(norm, 0.0, 1.0)
     return norm.astype(np.float32), float(lo), float(hi)
 
 
-def scene_stats(values):
-    """Mean and population standard deviation of the valid pixels (float64 accumulation)."""
-    v = np.asarray(values)  # index values
-    v = v[np.isfinite(v)]  # valid pixels only
+def scene_mean_std(values):
+    """Return the mean and standard deviation of the valid pixels.
+
+    Parameters
+    ----------
+    values : array_like
+        Index values (NaN = no data).
+
+    Returns
+    -------
+    mean : float
+        Mean of the finite values (float64 accumulation).
+    std : float
+        Population standard deviation of the finite values.
+    """
+    # Valid pixels only.
+    v = np.asarray(values)
+    v = v[np.isfinite(v)]
+    # Accumulate in float64 for accuracy on large grids.
     return float(v.mean(dtype=np.float64)), float(v.std(dtype=np.float64))
 
 
-def threshold_value(mean, std, k, direction):
-    """Equation (4): ``mean - k std`` (direction "low") or ``mean + k std`` ("high").
+def compute_threshold(mean, std, k, direction):
+    """Compute the flood threshold of equation (4).
+
+    Parameters
+    ----------
+    mean, std : float
+        Scene statistics of the rescaled index.
+    k : float
+        Threshold coefficient.
+    direction : {"low", "high"}
+        Side of the threshold on which flooded pixels lie.
+
+    Returns
+    -------
+    float
+        ``mean - k * std`` for "low", ``mean + k * std`` for "high".
 
     References
     ----------
-    .. [1] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H., Moradkhani, H. (2023). Fast flood
-           extent monitoring with SAR change detection using Google Earth Engine. IEEE Trans.
-           Geosci. Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097 (eq. 4; k = 1.5 as default, calibrated per site)
+    .. [1] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H.,
+           Moradkhani, H. (2023). Fast flood extent monitoring with SAR
+           change detection using Google Earth Engine. IEEE Trans. Geosci.
+           Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097 (eq. 4;
+           k = 1.5 as default, calibrated per site)
     """
+    # Flood is "k standard deviations beyond the mean" on its side.
     return mean - k * std if direction == "low" else mean + k * std
 
 
 def apply_threshold(values, threshold, direction):
-    """Flood candidates (strict ``lt`` / ``gt`` as in GEE); NaN -> False."""
-    v = np.asarray(values)  # index values
-    with np.errstate(invalid="ignore"):  # comparisons with NaN are False
+    """Flag flood candidates beyond a threshold.
+
+    Parameters
+    ----------
+    values : array_like
+        Index values.
+    threshold : float
+        Threshold from :func:`compute_threshold`.
+    direction : {"low", "high"}
+        Flooded side of the threshold.
+
+    Returns
+    -------
+    numpy.ndarray of bool
+        Strict ``<`` / ``>`` comparison as in GEE; NaN gives False.
+    """
+    v = np.asarray(values)
+    # Comparisons with NaN are False; silence the warning.
+    with np.errstate(invalid="ignore"):
         return (v < threshold) if direction == "low" else (v > threshold)
 
 
 # --------------------------------------------------------------------------
 # Masks and minimum mapping unit
 # --------------------------------------------------------------------------
-def slope_degrees(dem, pixel_size):
-    """Terrain slope in degrees from central differences.
+def slope_from_dem(dem, pixel_size):
+    """Compute terrain slope in degrees from central differences.
 
     Matches ``ee.Terrain.slope``, which uses the 4-connected neighbours of
     each pixel. Edges use one-sided differences; NaN propagates.
@@ -370,17 +575,22 @@ def slope_degrees(dem, pixel_size):
 
     References
     ----------
-    .. [1] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H., Moradkhani, H. (2023). Fast flood
-           extent monitoring with SAR change detection using Google Earth Engine. IEEE Trans.
-           Geosci. Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097 (``ee.Terrain.slope`` on the USGS 3DEP 10 m DEM)
+    .. [1] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H.,
+           Moradkhani, H. (2023). Fast flood extent monitoring with SAR
+           change detection using Google Earth Engine. IEEE Trans. Geosci.
+           Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097
+           (``ee.Terrain.slope`` on the USGS 3DEP 10 m DEM)
     """
-    z = np.asarray(dem, dtype=np.float64)  # elevations
-    dzdy, dzdx = np.gradient(z, abs(pixel_size[1]), abs(pixel_size[0]))  # central differences per metre
-    return np.degrees(np.arctan(np.hypot(dzdx, dzdy))).astype(np.float32)  # slope angle
+    # Elevations in float64.
+    z = np.asarray(dem, dtype=np.float64)
+    # Elevation change per metre along rows (y) and columns (x).
+    dzdy, dzdx = np.gradient(z, abs(pixel_size[1]), abs(pixel_size[0]))
+    # Slope angle of the gradient vector.
+    return np.degrees(np.arctan(np.hypot(dzdx, dzdy))).astype(np.float32)
 
 
-def slope_ok_mask(slope, max_slope_deg=5.0, mask_missing=False):
-    """True where slope is below ``max_slope_deg`` (GEE ``slope.lt(5)``).
+def gentle_slope_mask(slope, max_slope_deg=5.0, mask_missing=False):
+    """Flag pixels flat enough to be mapped (GEE ``slope.lt(5)``).
 
     Parameters
     ----------
@@ -399,26 +609,49 @@ def slope_ok_mask(slope, max_slope_deg=5.0, mask_missing=False):
 
     References
     ----------
-    .. [1] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H., Moradkhani, H. (2023). Fast flood
-           extent monitoring with SAR change detection using Google Earth Engine. IEEE Trans.
-           Geosci. Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097 (``slope < 5``)
+    .. [1] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H.,
+           Moradkhani, H. (2023). Fast flood extent monitoring with SAR
+           change detection using Google Earth Engine. IEEE Trans. Geosci.
+           Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097
+           (``slope < 5``)
     """
-    s = np.asarray(slope, dtype=np.float32)  # slope in degrees
-    with np.errstate(invalid="ignore"):  # NaN compares False
-        ok = s < max_slope_deg  # gentle terrain
-    return ok if mask_missing else (ok | ~np.isfinite(s))  # optionally keep pixels without DEM
+    s = np.asarray(slope, dtype=np.float32)
+    # Gentle terrain (NaN compares False).
+    with np.errstate(invalid="ignore"):
+        ok = s < max_slope_deg
+    # Optionally keep pixels without DEM data.
+    return ok if mask_missing else (ok | ~np.isfinite(s))
 
 
 def min_pixels_for_area(area_m2, pixel_size):
-    """Pixels needed to cover ``area_m2`` on a grid (at least 1).
+    """Return the number of pixels needed to cover an area (at least 1).
 
     Hamidi et al. used 25 pixels of 10 m x 10 m, i.e. 2500 m^2.
+
+    Parameters
+    ----------
+    area_m2 : float
+        Minimum mapping unit in square metres.
+    pixel_size : tuple of float
+        ``(xres, yres)`` in metres.
+
+    Returns
+    -------
+    int
+        Pixel count, rounded up.
     """
-    return max(1, int(math.ceil(area_m2 / (abs(pixel_size[0]) * abs(pixel_size[1])) - 1e-9)))  # round up
+    # Area of one pixel.
+    pixel_area = abs(pixel_size[0]) * abs(pixel_size[1])
+    # Round up (with tolerance for round-off), never below one pixel.
+    return max(1, int(math.ceil(area_m2 / pixel_area - 1e-9)))
 
 
-class Regions:
-    """Connected flood regions, labelled once and filtered by size many times.
+class ConnectedRegions:
+    """Connected flood regions, labelled once and filtered by size often.
+
+    The sweep tests several minimum areas on the same candidate mask.
+    Labelling is the expensive step, so it is done once here and each
+    minimum area then only needs a cheap lookup.
 
     Parameters
     ----------
@@ -427,38 +660,105 @@ class Regions:
     connectivity : {4, 8}, default 8
         Pixel connectivity (GEE ``connectedPixelCount`` uses 8).
 
+    Attributes
+    ----------
+    labels : numpy.ndarray of int32
+        Region label per pixel (0 = background).
+    n : int
+        Number of regions.
+    sizes : numpy.ndarray of int
+        Pixels per label (index 0 = background).
+
     References
     ----------
-    .. [1] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H., Moradkhani, H. (2023). Fast flood
-           extent monitoring with SAR change detection using Google Earth Engine. IEEE Trans.
-           Geosci. Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097 (``connectedPixelCount().gte(25)``)
+    .. [1] Hamidi, E., Peter, B. G., Munoz, D. F., Moftakhari, H.,
+           Moradkhani, H. (2023). Fast flood extent monitoring with SAR
+           change detection using Google Earth Engine. IEEE Trans. Geosci.
+           Remote Sens. 61, 4201419. doi:10.1109/TGRS.2023.3240097
+           (``connectedPixelCount().gte(25)``)
     """
 
     def __init__(self, mask, connectivity=8):
-        m = np.asarray(mask, dtype=bool)  # binary input
-        structure = np.ones((3, 3), bool) if connectivity == 8 else ndimage.generate_binary_structure(2, 1)  # neighbourhood
-        self.labels = np.empty(m.shape, dtype=np.int32)  # compact label image
-        self.n = ndimage.label(m, structure=structure, output=self.labels)  # connected components
-        self.sizes = np.bincount(self.labels.ravel())  # pixels per region (index 0 = background)
+        """Label the connected regions of a mask.
 
-    def keep(self, min_pixels):
-        """Pixels of regions with at least ``min_pixels`` pixels."""
-        keep = self.sizes >= min_pixels  # large-enough regions
-        keep[0] = False  # background is never kept
-        return keep[self.labels]  # map region flags back to pixels
+        Parameters
+        ----------
+        mask : array_like of bool
+            Flood candidates.
+        connectivity : {4, 8}, default 8
+            Pixel connectivity.
+        """
+        m = np.asarray(mask, dtype=bool)
+        # 8-connectivity: full 3x3 block; 4-connectivity: a cross.
+        if connectivity == 8:
+            structure = np.ones((3, 3), bool)
+        else:
+            structure = ndimage.generate_binary_structure(2, 1)
+        # Compact int32 label image, filled in place by ndimage.label.
+        self.labels = np.empty(m.shape, dtype=np.int32)
+        self.n = ndimage.label(m, structure=structure, output=self.labels)
+        # Pixels per region (index 0 is the background).
+        self.sizes = np.bincount(self.labels.ravel())
 
-    def count(self, min_pixels):
-        """Number of regions with at least ``min_pixels`` pixels."""
-        return int(np.count_nonzero(self.sizes[1:] >= min_pixels))  # exclude the background
+    def mask_at_least(self, min_pixels):
+        """Return the pixels of regions with at least ``min_pixels``.
+
+        Parameters
+        ----------
+        min_pixels : int
+            Minimum region size.
+
+        Returns
+        -------
+        numpy.ndarray of bool
+            Pixels of the large-enough regions.
+        """
+        # One flag per label; the background is never kept.
+        keep = self.sizes >= min_pixels
+        keep[0] = False
+        # Map the region flags back to pixels.
+        return keep[self.labels]
+
+    def count_at_least(self, min_pixels):
+        """Count the regions with at least ``min_pixels`` pixels.
+
+        Parameters
+        ----------
+        min_pixels : int
+            Minimum region size.
+
+        Returns
+        -------
+        int
+            Number of regions (background excluded).
+        """
+        # Skip index 0, the background.
+        return int(np.count_nonzero(self.sizes[1:] >= min_pixels))
 
 
 def remove_small_regions(mask, min_pixels, connectivity=8):
-    """Keep connected regions with at least ``min_pixels`` pixels."""
-    return Regions(mask, connectivity).keep(min_pixels)  # label once, filter once
+    """Keep only connected regions with at least ``min_pixels`` pixels.
+
+    Parameters
+    ----------
+    mask : array_like of bool
+        Input mask.
+    min_pixels : int
+        Minimum region size.
+    connectivity : {4, 8}, default 8
+        Pixel connectivity.
+
+    Returns
+    -------
+    numpy.ndarray of bool
+        Filtered mask.
+    """
+    # Label once, filter once.
+    return ConnectedRegions(mask, connectivity).mask_at_least(min_pixels)
 
 
-def flood_map(flood, valid, water=None, slope_ok=None):
-    """Combine final flood pixels and masks into the coded map.
+def encode_flood_map(flood, valid, water=None, slope_ok=None):
+    """Combine final flood pixels and masks into the coded flood map.
 
     Parameters
     ----------
@@ -474,28 +774,56 @@ def flood_map(flood, valid, water=None, slope_ok=None):
     Returns
     -------
     numpy.ndarray of uint8
-        ``DRY``, ``FLOOD``, ``PERMANENT_WATER`` and ``MASKED`` codes.
+        :data:`DRY`, :data:`FLOOD`, :data:`PERMANENT_WATER` and
+        :data:`MASKED` codes.
     """
-    masked = ~np.asarray(valid, bool)  # pixels without data
-    if slope_ok is not None:  # steep terrain is masked
+    # Pixels without data are masked, and so is steep terrain.
+    masked = ~np.asarray(valid, bool)
+    if slope_ok is not None:
         masked = masked | ~np.asarray(slope_ok, bool)
-    out = np.full(masked.shape, DRY, dtype=np.uint8)  # default: dry land
-    if water is not None:  # permanent water label
+    # Default: dry land.
+    out = np.full(masked.shape, DRY, dtype=np.uint8)
+    # Permanent water, then flood, then masked (later codes win).
+    if water is not None:
         out[np.asarray(water, bool) & ~masked] = PERMANENT_WATER
-    out[np.asarray(flood, bool) & ~masked] = FLOOD  # flood label
-    out[masked] = MASKED  # no data / steep
+    out[np.asarray(flood, bool) & ~masked] = FLOOD
+    out[masked] = MASKED
     return out
 
 
-def flood_candidates(norm, threshold, direction, valid, water=None, slope_ok=None):
-    """Thresholded NDFI with permanent water and steep pixels removed (before the MMU).
+def flood_candidates(norm, threshold, direction, valid, water=None,
+                     slope_ok=None):
+    """Threshold the NDFI and remove water and steep pixels (before MMU).
 
     GEE order: ``.where(swater_mask, 0).updateMask(slope_mask)`` happens
-    before ``connectedPixelCount``, so masks shape the region sizes.
+    before ``connectedPixelCount``, so the masks shape the region sizes.
+
+    Parameters
+    ----------
+    norm : numpy.ndarray
+        Smoothed, rescaled NDFI.
+    threshold : float
+        Threshold from :func:`compute_threshold`.
+    direction : {"low", "high"}
+        Flooded side of the threshold.
+    valid : array_like of bool
+        Pixels with NDFI values.
+    water : array_like of bool, optional
+        Permanent water (never flood).
+    slope_ok : array_like of bool, optional
+        False where terrain is too steep.
+
+    Returns
+    -------
+    numpy.ndarray of bool
+        Flood candidates before the minimum mapping unit.
     """
-    f = apply_threshold(norm, threshold, direction) & np.asarray(valid, bool)  # thresholded index
-    if water is not None:  # permanent water is never flood
+    # Thresholded index, restricted to valid pixels.
+    f = apply_threshold(norm, threshold, direction) & np.asarray(valid, bool)
+    # Permanent water is never flood.
+    if water is not None:
         f &= ~np.asarray(water, bool)
-    if slope_ok is not None:  # steep terrain removed
+    # Steep terrain is removed.
+    if slope_ok is not None:
         f &= np.asarray(slope_ok, bool)
     return f
