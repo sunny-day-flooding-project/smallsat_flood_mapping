@@ -9,9 +9,10 @@ that look at the observations themselves::
 Figures (in ``<overlap folder>/figures``, PDF + PNG, each with its data as CSV)
 --------------------------------------------------------------------------------
 7. ``fig7_separability``: distribution of the flood index (NDFI) inside the
-   observed features and on the unobserved land around them, unsmoothed and
-   after the focal mean of the best map (with its threshold), and the
-   separability (AUC) for every swept radius. AUC is the probability that a
+   observed features and on all other land (the whole scene by default;
+   ``background="area"`` for the evaluation area only), unsmoothed and after
+   the focal mean of the best map (with its threshold), and the separability
+   (AUC) for every swept radius, the unsmoothed index shown as r = 0. AUC is the probability that a
    pixel inside an observation has a more flood-like index than a
    background pixel (0.5 = no separation, 1 = perfect). Needs the sweep's
    intermediate ``ndfi_raw.tif`` / ``ndfi_norm_r<r>.tif``.
@@ -167,91 +168,193 @@ def auc(pos, neg, direction="high"):
     return float(a if direction == "high" else 1 - a)
 
 
-def _classes(ctx, codes):
-    """Pixel classes in the window: each layer's features, and unobserved land (background)."""
-    valid = (codes != ndfi.MASKED) & ctx.obs.area
-    land = valid & (codes != ndfi.PERMANENT_WATER)
-    out = {nm.replace("_", " "): ctx.obs.masks[nm] & land for nm in ctx.names}
-    out["Background land"] = land & ~ctx.obs.union
+FIG7_COLORS = ("#7B3294", "#008837", "#DDAA33")  # ColorBrewer PRGn ends: purple (roads), green (yards); gold
+FIG7_BG_FILL, FIG7_BG_EDGE = "#DDDDDD", "#A5A5A5"  # other land: light grey fill, mid-grey outline
+BACKGROUNDS = ("scene", "area")  # background land for figure 7: whole scene, or the evaluation area only
+
+
+def _classes(ctx, codes, background="scene"):
+    """Pixel classes on the full grid: each layer's features, and the other land ("background").
+
+    ``background="scene"`` uses all land of the scene outside the observed features;
+    ``"area"`` only the land of the evaluation area. Land excludes permanent water and
+    masked pixels in both cases.
+    """
+    r0, r1, c0, c1 = ctx.obs.window
+    land = (codes != ndfi.MASKED) & (codes != ndfi.PERMANENT_WATER)
+    union = np.zeros(codes.shape, bool)
+    union[r0:r1, c0:c1] = ctx.obs.union
+    out = {}
+    for nm in ctx.names:
+        m = np.zeros(codes.shape, bool)
+        m[r0:r1, c0:c1] = ctx.obs.masks[nm] & ctx.obs.area
+        out[nm.replace("_", " ")] = m & land
+    other = land & ~union
+    if background == "area":
+        region = np.zeros(codes.shape, bool)
+        region[r0:r1, c0:c1] = ctx.obs.area
+        other &= region
+    out["Background land"] = other
     return out
 
 
-def fig_separability(ctx, ranking, weight, rng):
-    """Index histograms (raw and smoothed at the best radius) and AUC against the focal radius."""
+def _rescale_bounds(ctx, radius):
+    """Scene minimum and maximum used to rescale the smoothed NDFI of a radius to 0-1 (or None)."""
+    table = ctx.sweep_dir / "sweep_results.csv"
+    if not table.exists():
+        return None
+    import csv
+    with open(table, newline="") as fh:
+        for r in csv.DictReader(fh):
+            try:
+                if float(r["focal_radius_m"]) == radius:
+                    return float(r["rescale_min"]), float(r["rescale_max"])
+            except (KeyError, ValueError):
+                return None
+    return None
+
+
+@sensitivity.publication
+def fig_separability(ctx, ranking, weight, rng, background="scene", bins=50):
+    """Figure 7: NDFI distributions (raw and smoothed at the best radius) and AUC against the focal radius.
+
+    Reported road and yard pixels are compared with the other land (``background``: the
+    whole scene or the evaluation area), sampled to 300,000 pixels with a fixed seed.
+    Panels a and b share one NDFI axis (-1 to 1; the smoothed index is converted back from
+    its 0-1 rescaling, which never changes which pixels are flagged) and the same bins, so
+    their heights are directly comparable: the share of each group's pixels in each bin.
+    """
     import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    if background not in BACKGROUNDS:
+        raise ValueError(f"background must be one of {BACKGROUNDS}")
     best = ctx.best(ranking, weight)[0]
-    raw = ctx.window_of("ndfi_raw.tif")
     radii = sorted((float(m.group(1)), p.name) for p in ctx.sweep_dir.glob("ndfi_norm_r*.tif")
                    if (m := re.match(r"ndfi_norm_r([-\d.e+]+)\.tif$", p.name)))
     r_best = best["focal_radius_m"]
     smooth_name = next((n for r, n in radii if r == r_best), None)
-    if raw is None or smooth_name is None:
+    if not (ctx.sweep_dir / "ndfi_raw.tif").exists() or smooth_name is None:
         LOG.warning("fig7 skipped: the sweep folder has no ndfi_raw.tif / ndfi_norm_r%g.tif "
                     "(run the sweep with outputs.write_intermediates: true)", r_best)
         return None
-    codes = raster.read_window(consensus.map_path(best, ctx.overlap_dir), *ctx.obs.window).data
-    classes = _classes(ctx, codes)
-    bg_idx = np.flatnonzero(classes["Background land"].ravel())
-    if bg_idx.size > 300_000:  # a fixed random sample keeps the AUC fast and the histogram smooth
-        bg_idx = rng.choice(bg_idx, 300_000, replace=False)
-    sample = {k: (np.flatnonzero(m.ravel()) if k != "Background land" else bg_idx) for k, m in classes.items()}
-    colors = {k: (sensitivity.LAYER_COLORS[i] if k != "Background land" else BACKGROUND_COLOR)
-              for i, k in enumerate(classes)}
+    full = lambda name: raster.read_raster(ctx.sweep_dir / name).data.ravel()  # noqa: E731 - one raster, flat
+    codes_img = raster.read_raster(consensus.map_path(best, ctx.overlap_dir))
+    pixel_area = abs(codes_img.transform[1] * codes_img.transform[5])
+    classes = _classes(ctx, codes_img.data, background)
+    bg_all = np.flatnonzero(classes["Background land"].ravel())
+    bg_idx = rng.choice(bg_all, 300_000, replace=False) if bg_all.size > 300_000 else bg_all  # fixed-seed sample
+    layers = [k for k in classes if k != "Background land"]
+    sample = {k: np.flatnonzero(classes[k].ravel()) for k in layers}
+    sample["Background land"] = bg_idx
+    colors = {k: FIG7_COLORS[i % len(FIG7_COLORS)] for i, k in enumerate(layers)}
+    del classes, codes_img
+    bounds = _rescale_bounds(ctx, r_best)  # undo the 0-1 rescaling so both panels share the NDFI axis
+    shared = bounds is not None
+    bg_km2 = bg_all.size * pixel_area / 1e6
 
-    fig, axes = plt.subplots(1, 3, figsize=(7.2, 2.5), gridspec_kw=dict(wspace=0.32, width_ratios=[1, 1, 1.05]))
+    fig = plt.figure(figsize=(7.2, 3.15), layout="constrained")
+    fig.get_layout_engine().set(w_pad=0.05, wspace=0.05)
+    gs = fig.add_gridspec(1, 3, width_ratios=[1, 1, 1.12])
+    ax_a = fig.add_subplot(gs[0, 0])
+    ax_b = fig.add_subplot(gs[0, 1], sharex=ax_a if shared else None, sharey=ax_a if shared else None)
+    ax_c = fig.add_subplot(gs[0, 2])
     table = []
-    smooth = ctx.window_of(smooth_name)
-    for ax, (data, title) in zip(axes[:2], ((raw, "NDFI, unsmoothed"),
-                                            (smooth, f"NDFI after focal mean, r = {r_best:g} m"))):
-        vals = {k: data.ravel()[i] for k, i in sample.items()}
-        pooled = np.concatenate([v[np.isfinite(v)] for v in vals.values()])
-        lo, hi = np.percentile(pooled, [0.5, 99.5])
-        bins = np.linspace(lo, hi, 70)
-        for k, v in vals.items():
-            v = v[np.isfinite(v)]
-            dens, edges = np.histogram(v, bins=bins, density=True)  # central 99 % of all values shown
-            ax.stairs(dens, edges, color=colors[k], lw=1.3 if k != "Background land" else 1.0,
-                      fill=k == "Background land", alpha=1.0 if k != "Background land" else 0.25)
-            if k != "Background land":
-                table.append(dict(panel=title, cls=k, n_pixels=v.size, median=float(np.median(v)),
-                                  auc_vs_background=auc(v, vals["Background land"], ctx.direction)))
-        ax.set_title(title, color=sensitivity.INK, loc="left")
-        ax.set_xlabel("NDFI" + (" (rescaled 0–1)" if data is smooth else ""))
-        ax.set_yticks([])
-        ax.spines["left"].set_visible(False)
-        ax.grid(axis="y", visible=False)
-        lines = [f"AUC {k.split()[0].lower()} {auc(vals[k], vals['Background land'], ctx.direction):.2f}"
-                 for k in vals if k != "Background land"]
-        ax.text(0.98 if ctx.direction == "low" else 0.02, 0.97, "\n".join(lines), transform=ax.transAxes,
-                ha="right" if ctx.direction == "low" else "left", va="top", fontsize=6, color=sensitivity.INK2)
+    edges = np.linspace(-1.0, 1.0, bins + 1)  # same bins for both histograms (0.04 NDFI wide by default)
+    panels = (("ndfi_raw.tif", ax_a, "NDFI, unsmoothed", "NDFI, unsmoothed", None),
+              (smooth_name, ax_b, f"NDFI after {r_best:g} m focal mean", f"NDFI after focal mean, r = {r_best:g} m",
+               bounds))
+    for name, ax, xlabel, key, unscale in panels:
+        data = full(name)
+        if unscale is not None:  # rescaled 0-1 back to NDFI units
+            data = data * np.float32(unscale[1] - unscale[0]) + np.float32(unscale[0])
+        vals = {k: data[i] for k, i in sample.items()}
+        vals = {k: v[np.isfinite(v)] for k, v in vals.items()}
+        e = edges if (name == "ndfi_raw.tif" or shared) else np.linspace(0.0, 1.0, bins + 1)
+        share = lambda v: np.histogram(v, bins=e)[0] * (100.0 / max(v.size, 1))  # noqa: E731 - % per bin
+        h = share(vals["Background land"])
+        ax.stairs(h, e, fill=True, color=FIG7_BG_FILL, zorder=1)
+        ax.stairs(h, e, color=FIG7_BG_EDGE, lw=0.6, zorder=2)
+        aucs = {}
+        for k in layers:
+            ax.stairs(share(vals[k]), e, color=colors[k], lw=1.6, zorder=3)
+            aucs[k] = auc(vals[k], vals["Background land"], ctx.direction)
+            table.append(dict(panel=key, cls=k, n_pixels=vals[k].size, median=float(np.median(vals[k])),
+                              auc_vs_background=aucs[k], background=background, background_km2=bg_km2,
+                              background_sample=int(bg_idx.size)))
+        far = 0.97 if ctx.direction == "high" else 0.03  # the corner beyond the flood side (above the histograms)
+        ax.text(far, 0.97, "AUC\n" + "\n".join(f"{k.split()[0].title()}s  {aucs[k]:.2f}" for k in layers),
+                transform=ax.transAxes, ha="right" if far > 0.5 else "left", va="top", fontsize=6.5,
+                color=sensitivity.INK, linespacing=1.4)
+        ax.set_xlabel(xlabel if (unscale is not None or name == "ndfi_raw.tif") else xlabel + " (rescaled 0–1)")
+        ax.set_xlim(e[0], e[-1])
+        ax.grid(axis="x", visible=False)
+        del data
+    ax_a.set_ylabel("Relative frequency (%)")  # share of each group's pixels per bin (caption: bin width)
+    ax_a.set_ylim(bottom=0)
+    if shared:
+        ax_b.tick_params(labelleft=False)
+    else:
+        ax_b.set_ylabel("Relative frequency (%)")
     thr = best.get("threshold")
-    if isinstance(thr, float) and np.isfinite(thr):  # the best map's threshold (same rescaled units)
-        axes[1].axvline(thr, color=sensitivity.INK, lw=0.8)
-        axes[1].annotate(f"threshold\n(k = {best['k']:g})", (thr, 1), xycoords=("data", "axes fraction"),
-                         xytext=(3, -3), textcoords="offset points", va="top", fontsize=6, color=sensitivity.INK,
-                         bbox=dict(facecolor=sensitivity.SURFACE, edgecolor="none", pad=0.8, alpha=0.85))
-    axes[0].set_ylabel("Density")
-    # AUC against the radius
-    ax = axes[2]
-    curves = {k: [] for k in classes if k != "Background land"}
+    if isinstance(thr, float) and np.isfinite(thr):  # the best map's threshold, in the units of panel b
+        if shared:
+            thr = bounds[0] + thr * (bounds[1] - bounds[0])
+        left = ctx.direction == "high"  # label on the side away from the reported flooding
+        ax_b.axvline(thr, color=sensitivity.INK, lw=0.9, zorder=4)
+        ax_b.annotate(f"Threshold\nk = {best['k']:g}".replace("-", "\u2212"), (thr, 0.97),
+                      xycoords=("data", "axes fraction"), xytext=(-4 if left else 4, 0), textcoords="offset points",
+                      va="top", ha="right" if left else "left", fontsize=6.5, color=sensitivity.INK, zorder=5,
+                      bbox=dict(facecolor=sensitivity.SURFACE, edgecolor="none", pad=0.8, alpha=0.9))
+    # c: AUC against the focal radius; r = 0 is the unsmoothed index
+    raw_auc = {r["cls"]: r["auc_vs_background"] for r in table if r["panel"] == "NDFI, unsmoothed"}
+    curves = {k: [(0.0, raw_auc[k])] for k in layers}
     for r, name in radii:
-        d = ctx.window_of(name).ravel()
-        for k in curves:
-            a = auc(d[sample[k]], d[sample["Background land"]], ctx.direction)
-            curves[k].append(a)
-            table.append(dict(panel="AUC vs radius", cls=k, radius_m=r, auc_vs_background=a))
-    for k, ys in curves.items():
-        ax.plot([r for r, _ in radii], ys, color=colors[k], lw=1.4, marker="o", ms=2.6)
-    ax.axvline(r_best, color=sensitivity.AXIS, lw=0.7, zorder=1)
-    ax.axhline(0.5, color=sensitivity.AXIS, lw=0.7, zorder=1)
-    ax.set_xlabel("Focal radius r (m)")
-    ax.set_ylabel("AUC vs background land")
-    ax.set_title("Separability", color=sensitivity.INK, loc="left")
-    from matplotlib.lines import Line2D
-    from matplotlib.patches import Patch
-    handles = [Line2D([], [], color=colors[k], lw=1.4) for k in curves] + [Patch(fc=BACKGROUND_COLOR, alpha=0.4)]
-    fig.legend(handles, list(curves) + ["Background land"], loc="lower center", ncol=len(handles),
-               bbox_to_anchor=(0.5, 0.98), handlelength=1.6)
+        data = full(name)
+        for k in layers:
+            a = auc(data[sample[k]], data[sample["Background land"]], ctx.direction)
+            curves[k].append((r, a))
+            table.append(dict(panel="AUC vs radius", cls=k, radius_m=r, auc_vs_background=a, background=background,
+                              background_km2=bg_km2, background_sample=int(bg_idx.size)))
+        del data
+    for k, pts in curves.items():
+        xs, ys = zip(*pts)
+        ax_c.plot(xs, ys, color=colors[k], lw=1.6, marker="o", ms=3.2, mec=sensitivity.SURFACE, mew=0.5, zorder=3)
+    ax_c.axhline(0.5, color=sensitivity.AXIS, lw=0.8, zorder=1)
+    ax_c.text(0.02, 0.5, "No Separation", transform=ax_c.get_yaxis_transform(), ha="left", va="bottom",
+              fontsize=6.5, color=sensitivity.INK)
+    ax_c.axvline(r_best, color=sensitivity.AXIS, lw=0.8, zorder=1)
+    ax_c.annotate(f"Best Map\nr = {r_best:g} m", (r_best, 0.2), xycoords=("data", "axes fraction"), xytext=(-4, 0),
+                  textcoords="offset points", ha="right", va="bottom", fontsize=6.5, color=sensitivity.INK)
+    ax_c.set_ylim(0.45, 1.0)
+    rmax = max(r for r, _ in radii)
+    ax_c.set_xlim(-0.4, rmax + 0.4)
+    ax_c.set_xticks([0] + list(range(2, int(rmax) + 1, 2)))
+    ax_c.set_xlabel("Focal mean radius r (m); 0 = unsmoothed")
+    ax_c.set_ylabel("AUC")
+    if shared:  # panel b also shows the rescaled 0-1 values the threshold is applied to (same quantity, exact map)
+        lo_b, hi_b = bounds
+        top = ax_b.secondary_xaxis("top", functions=(lambda x: (x - lo_b) / (hi_b - lo_b),
+                                                     lambda u: lo_b + u * (hi_b - lo_b)))
+        top.set_xticks([0, 0.25, 0.5, 0.75, 1.0])
+        top.set_xlabel("Rescaled 0–1, as thresholded", fontsize=7, color=sensitivity.INK, labelpad=3)
+        top.tick_params(labelsize=6.5, colors=sensitivity.INK, labelcolor=sensitivity.INK)
+    for ax, letter in ((ax_a, "a"), (ax_b, "b"), (ax_c, "c")):  # panel letters only; the caption explains them
+        ax.text(0.02, 0.98, letter, transform=ax.transAxes, ha="left", va="top", fontweight="bold", fontsize=10,
+                color=sensitivity.INK)
+    where = "Whole Scene" if background == "scene" else "Evaluation Area"
+    ha = lambda n_px: n_px * pixel_area / 1e4  # noqa: E731 - hectares
+    handles = [Line2D([], [], color=colors[k], lw=1.8) for k in layers]
+    handles.append(Patch(facecolor=FIG7_BG_FILL, edgecolor=FIG7_BG_EDGE, linewidth=0.6))
+    labels = [f"Reported {k.split()[0].title()} Flooding\n{sample[k].size:,} px · {ha(sample[k].size):.2f} ha"
+              for k in layers]
+    labels.append(f"Other Land, {where}\n{bg_all.size:,} px · {ha(bg_all.size):,.0f} ha "
+                  f"({bg_idx.size:,}-px sample)")
+    fig.legend(handles, labels, loc="outside lower center", ncol=len(handles), handlelength=1.8,
+               columnspacing=2.2, frameon=False)
+    LOG.info("fig7: background = other land of the %s (%.2f km2, %d-pixel sample); AUC raw / r = %g m: %s",
+             where.lower(), bg_km2, bg_idx.size, r_best,
+             ", ".join(f"{k} {curves[k][0][1]:.3f} / {dict(curves[k])[r_best]:.3f}" for k in layers))
     return fig, table
 
 
@@ -502,7 +605,8 @@ def fig_weight_examples(ctx, ranking, weights):
 # Driver
 # --------------------------------------------------------------------------
 def make_figures(overlap_dir, out_dir=None, ranking="combined", weight=1.0, top=20, weights=(1.0, 2.5, 3.0),
-                 n_boot=1000, seed=0, shapefiles=None, formats=("pdf", "png"), jobs=4):
+                 n_boot=1000, seed=0, shapefiles=None, formats=("pdf", "png"), jobs=4, background="scene",
+                 figures=(7, 8, 9, 10)):
     """Write figures 7-10 and their tables; returns ``{name: [paths]}``.
 
     Parameters
@@ -522,7 +626,12 @@ def make_figures(overlap_dir, out_dir=None, ranking="combined", weight=1.0, top=
     n_boot : int, default 1000
         Bootstrap resamples (figures 8 and 9).
     seed : int, default 0
-        Random seed (reproducible figures).
+        Random seed (reproducible figures; each figure draws from its own stream, so making
+        one figure alone gives the same result as making all of them).
+    background : {"scene", "area"}, default "scene"
+        Other land compared with the observations in figure 7.
+    figures : tuple of int
+        Which of figures 7-10 to make.
     """
     import matplotlib
     matplotlib.use("Agg")
@@ -531,7 +640,7 @@ def make_figures(overlap_dir, out_dir=None, ranking="combined", weight=1.0, top=
     ctx.prefix(ranking)  # validate
     out_dir = Path(out_dir) if out_dir else Path(overlap_dir) / "figures"
     out_dir.mkdir(parents=True, exist_ok=True)
-    rng = np.random.default_rng(seed)
+    rngs = dict(zip((7, 8, 9), (np.random.default_rng(s) for s in np.random.SeedSequence(seed).spawn(3))))  # one per figure
     written = {}
 
     def emit(name, result):
@@ -543,11 +652,16 @@ def make_figures(overlap_dir, out_dir=None, ranking="combined", weight=1.0, top=
         written[name].append(str(out_dir / f"{name}.csv"))
         LOG.info("wrote %s", name)
 
-    emit("fig7_separability", fig_separability(ctx, ranking, weight, rng))
-    ctx.feature_counts(jobs)
-    emit("fig8_detection_vs_size", fig_detection_vs_size(ctx, ranking, weight, top, rng, n_boot))
-    emit("fig9_ranking_stability", fig_ranking_stability(ctx, ranking, weight, rng, n_boot))
-    emit("fig10_weight_examples", fig_weight_examples(ctx, ranking, weights))
+    if 7 in figures:
+        emit("fig7_separability", fig_separability(ctx, ranking, weight, rngs[7], background))
+    if 8 in figures or 9 in figures:
+        ctx.feature_counts(jobs)
+    if 8 in figures:
+        emit("fig8_detection_vs_size", fig_detection_vs_size(ctx, ranking, weight, top, rngs[8], n_boot))
+    if 9 in figures:
+        emit("fig9_ranking_stability", fig_ranking_stability(ctx, ranking, weight, rngs[9], n_boot))
+    if 10 in figures:
+        emit("fig10_weight_examples", fig_weight_examples(ctx, ranking, weights))
     return written
 
 
@@ -567,10 +681,15 @@ def main(argv=None):
     ap.add_argument("-s", "--shapefiles", nargs="+", help="observation shapefiles (default: from the overlap run)")
     ap.add_argument("--formats", nargs="+", default=["pdf", "png"], help="figure formats (default pdf png)")
     ap.add_argument("-j", "--jobs", type=int, default=4, help="maps read in parallel (default 4)")
+    ap.add_argument("--figures", type=int, nargs="+", default=[7, 8, 9, 10], choices=[7, 8, 9, 10],
+                    help="figures to make (default: all four)")
+    ap.add_argument("--background", choices=BACKGROUNDS, default="scene",
+                    help="other land compared with the observations in figure 7: the whole scene (default) or "
+                         "the evaluation area only")
     a = ap.parse_args(argv)
     workflow.configure_console_logging()
     make_figures(a.overlap_dir, a.out, a.ranking, a.weight, a.top, tuple(a.weights), a.bootstrap, a.seed,
-                 a.shapefiles, tuple(a.formats), a.jobs)
+                 a.shapefiles, tuple(a.formats), a.jobs, a.background, tuple(a.figures))
     return 0
 
 

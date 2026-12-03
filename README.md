@@ -554,7 +554,7 @@ python -m capella_flood.diagnostics results/sept2025_v5/overlap --ranking Road_F
 
 | Figure | Shows | Question it answers |
 |---|---|---|
-| `fig7_separability` | Distribution of the flood index (NDFI) inside each observation layer and on unobserved land, unsmoothed and after the focal mean of the best map (with its threshold), plus the AUC against the background for every swept radius | Is minor flooding separable from dry land in the SAR signal, and how much does smoothing help? |
+| `fig7_separability` | Distribution of the flood index (NDFI) inside each observation layer and on all other land of the scene, unsmoothed and after the focal mean of the best map (with its threshold), plus the AUC against that land for every swept radius (r = 0: unsmoothed) | Is minor flooding separable from other land in the SAR signal, and how much does smoothing help? |
 | `fig8_detection_vs_size` | Share of the top-N maps detecting each observed feature against its area, with a logistic fit and the area at 50 % detection (bootstrap 95 % interval) | What is the smallest flooded area the method can see? |
 | `fig9_ranking_stability` | The observed features resampled with replacement (1,000 times, within each layer) and all maps re-ranked: rank spread and win share of the ten best maps, and how often each parameter value wins | Does the chosen setting depend on which few observations happen to exist? |
 | `fig10_weight_examples` | The observation area as mapped by the best map for each false-alarm weight W | What does the weighting look like on the ground? |
@@ -571,7 +571,26 @@ python -m capella_flood.diagnostics results/sept2025_v5/overlap --ranking Road_F
   resamples of the features (Efron and Tibshirani 1993).
 * In the ranking bootstrap, hit rates are pooled over the resampled features' pixels,
   and each map's false-alarm rate is kept fixed. The background is not resampled.
-* `--seed` makes the resampling reproducible (default 0).
+* `--seed` makes the resampling reproducible (default 0). Each figure draws from its own
+  random stream, so `--figures 7` redraws Figure 7 alone without changing Figures 8–9.
+* Figure 7 compares the reported pixels with all other land in the scene (outside the
+  polygons, excluding permanent water and masked pixels), sampled to 300,000 pixels.
+  `--background area` restricts that land to the evaluation area. On the Core Sound run,
+  the whole scene gives AUC 0.86 (roads) and 0.93 (yards) after smoothing; the evaluation
+  area gives 0.76 and 0.88, because land near the observations includes marsh and
+  unreported flooding.
+* Figure 7 colours: purple (roads) and green (yards), the two ends of ColorBrewer's PRGn
+  scheme, over a light grey fill (other land). The pair stays distinct under simulated
+  protanopia, deuteranopia and tritanopia (smallest OKLab difference 20) and both colours
+  stand well apart from the grey fill.
+* Panels a and b share one NDFI axis (−1 to 1) and identical bins (0.04 NDFI wide). The
+  smoothed index is converted back from its 0–1 rescaling using the stretch the sweep
+  recorded (`rescale_min`, `rescale_max` in `sweep_results.csv`); the rescaling never
+  changes which pixels are flagged, and AUC is unaffected by it. The y-axis is the share
+  of each group's pixels in each bin, so heights are comparable across both panels, and
+  each curve sums to 100 %. A second axis along the top of panel b gives the same values
+  rescaled to 0–1, the units the threshold is applied in.
+* Panels carry letters only (a, b, c); the paper's caption describes them.
 
 
 ### Land cover of mapped flooding and road cross-sections
@@ -603,19 +622,105 @@ python -m capella_flood.landcover results/sept2025_decNoFlood/overlap \
   decides categories 1–3. The 30 m land cover only labels the remaining pervious
   pixels. The categories are also written as
   `landcover_categories.tif`, with a legend CSV, for checking in a GIS.
-* **`fig12_road_cross_section`**: every land pixel within `--profile-m` (25 m) of a
-  centerline is binned by distance to its nearest centerline. Two groups are compared:
-  roads inside reported road-flooding features, and all other roads in the evaluation
-  area (the control). Panels, against distance:
-  * impervious share, which shows where the pavement ends;
-  * pre-flood and post-flood backscatter, and the change between them;
-  * the separability of flooded vs control roads (AUC);
-  * how often the best map flags each distance.
+* **`fig12_road_cross_section`** (supplement; styled like Figure 7): every land pixel
+  within `--profile-m` (25 m) of a centerline is binned by distance to its nearest
+  centerline. Two groups are compared: roads inside reported road-flooding features
+  (purple), and all other roads in the evaluation area (grey, the control). Panels:
+  * a: impervious cover, which shows where the pavement ends (the vertical line in every
+    panel);
+  * b: the unsmoothed NDFI (median and interquartile range), in the same units as
+    Figure 7a. The flooded roads' peak is labelled with its equivalent change in dB:
+    linear NDFI and the post − pre change in dB are one-to-one transforms of each other.
+    The table still lists pre, post and change in dB;
+  * c: the AUC of flooded vs control roads at each distance, on the NDFI, on the same
+    0.45–1 scale as Figure 7c.
 
   Pixels of other observation layers (for example yards) are left out of the profiles.
+* **`fig12_schematic`** (supplement, accompanies Figure 12): how the corridors are built,
+  drawn on the real data. Panel a shows the evaluation area with every road's 0–25 m
+  corridor: purple where the nearest centerline point lies inside a road-flooding
+  polygon, grey otherwise. Panel b zooms on the largest road polygon, with its corridor
+  shaded in 5 m distance bands and example pixels joined to the centerline point their
+  distance is measured to. The corridor stops where the road leaves the polygon, because
+  beyond that point the nearest centerline lies outside it.
+* **`fig12_combined`** (one figure combining the schematic and the cross-section): panel a
+  is the zoom map over greyscale Esri World Imagery. It shows:
+  * the flooded corridor in 5 m distance bands;
+  * other roads' corridors lightened;
+  * road-flooding polygons in blue hatching and yard polygons in green dot hatching;
+  * centerlines in white.
+
+  An inset in its upper left shows the whole evaluation area and the zoom extent. Panels b–d
+  are the three cross-section panels; the map keys sit between the two rows, and the figure is
+  written at 600 dpi. The imagery is fetched from Esri's export service in
+  the grid's CRS and cached with the other downloads (`ancillary.cache_dir`). If it cannot be
+  fetched (for example offline), the pre-flood radar image is used instead. Credit the
+  imagery as "Esri, Vantor, Earthstar Geographics, and the GIS User Community" (printed on
+  the map).
+* Figures 7, 12 and the schematic use black axes, ticks, labels and annotations for print;
+  gridlines and reference lines stay light.
 
 Rasters in NAD83 / UTM (any zone) are sampled onto the grid with the built-in projection
 (nearest neighbour). Centerlines in State Plane need `pyproj`.
+
+
+### Comparing runs
+
+`capella_flood.compare_runs` overlays the results of two or three finished runs, for
+example the same sweep on a 1 m and a 0.5 m grid. Each run needs its overlap step and
+figure scripts run first; the comparison only reads their tables:
+
+```bash
+python -m capella_flood.compare_runs \
+    results/sept2025_decNoFlood/overlap results/sept2025_decNoFlood_0.5mRes/overlap \
+    --labels "1 m" "0.5 m" -o results/resolution_comparison
+```
+
+| Output | Content |
+|---|---|
+| `cmp_summary.csv` | One row per run: grid, number of maps, best map and its hit, false alarm and TSS at W = 1 and at `--weight` (default 2.5) per ranking, AUC raw and best-smoothed, size at 50 % detection, ranking stability, unreported flood and its marsh share |
+| `cmp1_profiles` | Best score with each value of r, k and minimum area fixed, per layer |
+| `cmp2_separability` | AUC against focal radius per layer (diamond: unsmoothed index) |
+| `cmp3_tradeoff` | Hit / false-alarm fronts per layer, with the best maps at W = 1 and `--weight` |
+| `cmp4_road_cross_section` | Change, AUC and flagged share against distance from the centerline for flooded roads |
+
+Figures whose input tables are missing in any run are skipped with a warning.
+
+
+### How much does the evaluation area matter?
+
+The reported polygons show where flooding was seen, not where it was absent, so the
+land around them is a background of unknown status. Every score that uses that
+background depends on which land is chosen: the background flagging rate, TSS, and
+the weighted score. `capella_flood.evaluation_area` re-scores finished runs with
+several evaluation areas and compares the rankings:
+
+```bash
+python -m capella_flood.evaluation_area results/sept2025_decNoFlood results/sept2025_decNoFlood_0.5mRes \
+    --labels "1 m" "0.5 m" --shapefiles data/road_flooding data/yard_flooding \
+    --variants bbox:50 bbox:100 bbox:250 scene -o results/evaluation_area_comparison
+```
+
+Variants:
+
+| Variant | Evaluation area |
+|---|---|
+| `bbox:<m>` | Bounding box of all polygons plus `<m>` metres |
+| `buffer:<m>` | Only pixels within `<m>` metres of a polygon |
+| `scene` | The whole map |
+
+Each run is scored into `<run>/overlap_<variant>`. An existing `overlap/` folder with
+the same settings is reused.
+
+`area_summary.csv` gives, per run, variant, ranking and W:
+* the best map and its parameters;
+* its hit rate, background flagging rate and score;
+* the size of the evaluation area;
+* how much the whole ranking moves relative to `bbox:100`: the Spearman rank
+  correlation of all maps' scores, and the overlap of the top 20.
+
+`area_sensitivity_W<w>` plots the best map's score, rates and parameters against the
+evaluation area.
 
 ## Replicating the paper, and differences from it
 

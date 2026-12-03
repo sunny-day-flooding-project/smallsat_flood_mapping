@@ -54,7 +54,7 @@ from pathlib import Path  # filesystem paths
 import numpy as np  # array maths
 from scipy import ndimage  # distances to the centerlines
 
-from . import consensus, diagnostics, ndfi, raster, sensitivity, vector, water, workflow  # shared pieces
+from . import ancillary, consensus, diagnostics, ndfi, raster, sensitivity, vector, water, workflow  # shared pieces
 
 LOG = logging.getLogger("capella_flood.landcover")  # explicit: __name__ is "__main__" under python -m
 
@@ -75,7 +75,6 @@ CCAP_GROUPS = {4: (15, 18), 5: (13, 14, 16, 17, 22, 23), 6: (2, 3, 4, 5), 7: (6,
 NONE = water.NONE  # "no data" in sampled rasters
 sample_rasters = water.sample_rasters  # windowed nearest-neighbour sampling (shared with the water mask)
 SERIES_COLORS = sensitivity.LAYER_COLORS  # one colour per weight W (categorical slots 1-3)
-FLOODED_COLOR, CONTROL_COLOR = sensitivity.LAYER_COLORS[0], sensitivity.MUTED  # cross-section groups
 
 
 # --------------------------------------------------------------------------
@@ -191,7 +190,7 @@ def fig_unreported(results, weights):
 # --------------------------------------------------------------------------
 # Figure 12: cross-section of the roads
 # --------------------------------------------------------------------------
-def cross_section(dist, nearest_in_flooded, land, values, profile_m, pixel):
+def cross_section(dist, nearest_in_flooded, land, values, profile_m, pixel, auc_on="change_db", direction="low"):
     """Statistics per distance bin for flooded and control road corridors.
 
     Parameters
@@ -208,6 +207,10 @@ def cross_section(dist, nearest_in_flooded, land, values, profile_m, pixel):
         Largest distance.
     pixel : float
         Bin width (m), normally the grid spacing.
+    auc_on : str, default "change_db"
+        Entry of ``values`` the AUC of flooded vs control pixels is computed on.
+    direction : {"low", "high"}, default "low"
+        Side of ``auc_on`` that indicates flooding (change in dB: low; linear NDFI: high).
 
     Returns
     -------
@@ -231,49 +234,406 @@ def cross_section(dist, nearest_in_flooded, land, values, profile_m, pixel):
                     q = np.percentile(s, [25, 50, 75]) if s.size else [np.nan] * 3
                     row.update({f"{name}_q25": q[0], f"{name}_median": q[1], f"{name}_q75": q[2]})
             rows.append(row)
-        ch = values["change_db"]
-        a = diagnostics.auc(ch[groups["flooded"]], ch[groups["control"]], "low")  # flooded = darker after
+        ch = values[auc_on]
+        a = diagnostics.auc(ch[groups["flooded"]], ch[groups["control"]], direction)
         for r in rows[-2:]:
             r["auc_flooded_vs_control"] = a
     return rows
 
 
-def fig_cross_section(rows, best_label, edge_m):
-    """Six panels against distance from the centerline."""
+@sensitivity.publication
+def fig_cross_section(rows, edge_m, pixel_area, mode="linear", ndfi_key="ndfi", fig=None, letters=("a", "b", "c")):
+    """Figure 12 (supplement): impervious cover, unsmoothed NDFI and AUC against distance from the centerline.
+
+    Styled like figure 7: purple for roads in reported road flooding, grey for the other roads,
+    panel letters only, Title Case annotations and the legend below. Lines are medians (panel
+    b) or shares (panel a); bands are interquartile ranges. With ``fig`` (a figure or sub-figure)
+    the three panels and their legend are drawn into it instead of a new figure.
+    """
     import matplotlib.pyplot as plt
-    fig, axes = plt.subplots(2, 3, figsize=(7.2, 4.4), sharex=True, layout="constrained")
-    spec = [("impervious_pct", "Impervious (%)", "line"), ("pre_db", "Pre-flood σ⁰ (dB)", "band"),
-            ("post_db", "Post-flood σ⁰, normalized (dB)", "band"),
-            ("change_db", "Change post − pre (dB)", "band"), ("auc_flooded_vs_control", "AUC flooded vs control", "auc"),
-            ("flagged_pct", f"Flagged by best map (%)", "line")]
-    for ax, (key, ylabel, kind) in zip(axes.ravel(), spec):
-        for g, color in (("control", CONTROL_COLOR), ("flooded", FLOODED_COLOR)):
-            rs = [r for r in rows if r["group"] == g]
-            x = np.array([r["distance_m"] for r in rs])
-            if kind == "band":
-                q25 = np.array([r[f"{key}_q25"] for r in rs])
-                q75 = np.array([r[f"{key}_q75"] for r in rs])
-                med = np.array([r[f"{key}_median"] for r in rs])
-                ax.fill_between(x, q25, q75, color=color, alpha=0.15, lw=0)
-                ax.plot(x, med, color=color, lw=1.4)
-            elif kind == "line":
-                ax.plot(x, [r[key] for r in rs], color=color, lw=1.4)
-            elif g == "flooded":  # AUC: one curve
-                ax.plot(x, [r[key] for r in rs], color=sensitivity.INK, lw=1.4, marker="o", ms=2.2)
-                ax.axhline(0.5, color=sensitivity.AXIS, lw=0.7, zorder=1)
-        ax.axvline(edge_m, color=sensitivity.AXIS, lw=0.7, zorder=1)
-        ax.set_ylabel(ylabel)
-        if key == "change_db":
-            ax.axhline(0, color=sensitivity.AXIS, lw=0.7, zorder=1)
-    axes[0, 0].annotate(f"paved edge ≈ {edge_m:.0f} m", (edge_m, 0.97), xycoords=("data", "axes fraction"),
-                        xytext=(3, 0), textcoords="offset points", va="top", fontsize=6, color=sensitivity.MUTED)
-    for ax in axes[1]:
-        ax.set_xlabel("Distance from road centerline (m)")
-    axes[1, 2].set_title(best_label, color=sensitivity.MUTED, fontsize=6, loc="left")
     from matplotlib.lines import Line2D
-    fig.legend([Line2D([], [], color=FLOODED_COLOR, lw=1.6), Line2D([], [], color=CONTROL_COLOR, lw=1.6)],
-               ["Roads in reported road-flooding features", "Other roads in the evaluation area (control)"],
-               loc="outside upper center", ncol=2, handlelength=1.6)
+    from matplotlib.patches import Patch
+    road = diagnostics.FIG7_COLORS[0]
+    ctrl_line, ctrl_fill = "#8A8A8A", diagnostics.FIG7_BG_FILL
+    groups = {g: [r for r in rows if r["group"] == g] for g in ("flooded", "control")}
+    x = np.array([r["distance_m"] for r in groups["flooded"]])
+    if fig is None:
+        fig = plt.figure(figsize=(7.2, 3.0), layout="constrained")
+        fig.get_layout_engine().set(w_pad=0.05, wspace=0.06)
+    gs = fig.add_gridspec(1, 3)
+    ax_a, ax_b, ax_c = (fig.add_subplot(gs[0, i]) for i in range(3))
+    # a: impervious cover
+    for g, color in (("control", ctrl_line), ("flooded", road)):
+        ax_a.plot(x, [r["impervious_pct"] for r in groups[g]], color=color, lw=1.6, zorder=3)
+    ax_a.set_ylim(0, 110)
+    ax_a.set_yticks(range(0, 101, 20))
+    ax_a.set_ylabel("Impervious cover (%)")
+    ax_a.annotate(f"Paved Edge\n≈ {edge_m:g} m", (edge_m, 0.55), xycoords=("data", "axes fraction"), xytext=(5, 0),
+                  textcoords="offset points", ha="left", va="center", fontsize=6.5, color=sensitivity.INK)
+    # b: unsmoothed NDFI, median and interquartile range
+    for g, color, fill, alpha in (("control", ctrl_line, ctrl_fill, 1.0), ("flooded", road, road, 0.18)):
+        q25 = [r[f"{ndfi_key}_q25"] for r in groups[g]]
+        q75 = [r[f"{ndfi_key}_q75"] for r in groups[g]]
+        ax_b.fill_between(x, q25, q75, color=fill, alpha=alpha, lw=0, zorder=1 if g == "control" else 2)
+        ax_b.plot(x, [r[f"{ndfi_key}_median"] for r in groups[g]], color=color, lw=1.6, zorder=3)
+    ax_b.axhline(0, color=sensitivity.AXIS, lw=0.8, zorder=0)
+    ax_b.text(0.98, 0, "No Change", transform=ax_b.get_yaxis_transform(), ha="right", va="top", fontsize=6.5,
+              color=sensitivity.INK)
+    lo_b, hi_b = ax_b.get_ylim()
+    ax_b.set_ylim(lo_b, hi_b + 0.18 * (hi_b - lo_b))  # headroom for the panel letter
+    med = np.array([r[f"{ndfi_key}_median"] for r in groups["flooded"]])
+    i_pk = int(np.nanargmax(med) if mode == "linear" else np.nanargmin(med))  # strongest flood signal
+    label = f"Peak at {x[i_pk]:g} m"
+    if mode == "linear":  # the linear NDFI maps one-to-one onto the change in dB: (1 - q) / (1 + q), q = post / pre
+        label += f"\n(≈ {10 * np.log10((1 - med[i_pk]) / (1 + med[i_pk])):.1f} dB)".replace("-", "\u2212")
+    ax_b.annotate(label, (x[i_pk], med[i_pk]), xytext=(8, 10), textcoords="offset points", ha="left", va="bottom",
+                  fontsize=6.5, color=sensitivity.INK,
+                  arrowprops=dict(arrowstyle="-", color=sensitivity.MUTED, lw=0.6, shrinkA=0, shrinkB=2))
+    ax_b.set_ylabel("NDFI, unsmoothed (median)")
+    # c: AUC of flooded vs control roads at each distance (same scale as figure 7c)
+    ax_c.plot(x, [r["auc_flooded_vs_control"] for r in groups["flooded"]], color=road, lw=1.6, marker="o", ms=3.2,
+              mec=sensitivity.SURFACE, mew=0.5, zorder=3)
+    ax_c.axhline(0.5, color=sensitivity.AXIS, lw=0.8, zorder=1)
+    ax_c.text(0.98, 0.495, "No Separation", transform=ax_c.get_yaxis_transform(), ha="right", va="top",
+              fontsize=6.5, color=sensitivity.INK)
+    ax_c.set_ylim(0.45, 1.0)
+    ax_c.set_ylabel("AUC")
+    for ax, letter in zip((ax_a, ax_b, ax_c), letters):
+        ax.axvline(edge_m, color=sensitivity.AXIS, lw=0.8, zorder=0)  # paved edge in every panel
+        ax.set_xlim(0, x.max() + 0.5)
+        ax.set_xlabel("Distance from road centerline (m)")
+        ax.grid(axis="x", visible=False)
+        ax.text(0.02, 0.98, letter, transform=ax.transAxes, ha="left", va="top", fontweight="bold", fontsize=10,
+                color=sensitivity.INK)
+    n = {g: sum(r["n_pixels"] for r in groups[g]) for g in groups}
+    ha = lambda k: n[k] * pixel_area / 1e4  # noqa: E731 - hectares
+    handles = [Line2D([], [], color=road, lw=1.8), Line2D([], [], color=ctrl_line, lw=1.8),
+               Patch(facecolor=road, alpha=0.18, edgecolor="none")]
+    labels = [f"Corridors of Reported Flooded Roads (0–25 m)\n{n['flooded']:,} px · {ha('flooded'):.2f} ha",
+              f"Corridors of Other Roads (0–25 m)\n{n['control']:,} px · {ha('control'):.1f} ha",
+              "Shading: Interquartile Range"]
+    fig.legend(handles, labels, loc="outside lower center", ncol=3, handlelength=1.8, columnspacing=2.2,
+               frameon=False)
+    return fig
+
+
+CORRIDOR_BANDS = ("#40004B", "#762A83", "#9970AB", "#C2A5CF", "#E7D4E8")  # PRGn purples, dark = near centerline
+OTHER_CORRIDOR = "#BDBDBD"  # corridors of the other roads
+
+
+@sensitivity.publication
+def fig_corridor_schematic(ctx, road_layer, lines, rmask, dist, ir, ic, nearest_flooded, land, backdrop, profile_m,
+                           band_m=5.0, examples_m=(2.0, 6.0, 15.0)):
+    """Schematic for figure 12: how road-corridor pixels are grouped and measured, drawn on the real data.
+
+    a: the evaluation area with the 0-``profile_m`` corridors of every road, purple where the
+    nearest centerline runs through a reported road-flooding polygon, grey otherwise.
+    b: one flooded road (the largest road polygon), its corridor shaded by distance to the
+    nearest centerline, and example pixels joined to the centerline point they are measured to.
+    """
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import BoundaryNorm, ListedColormap
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch, Rectangle
+    from matplotlib import patheffects
+    x0, dx, _, y0, _, dy = ctx.obs.transform
+    h, w = dist.shape
+    flooded = land & nearest_flooded
+    other = land & ~nearest_flooded
+    bands = np.where(flooded, np.minimum(dist // band_m, len(CORRIDOR_BANDS) - 1), np.nan)
+    edges = np.arange(0, profile_m + band_m, band_m)[:len(CORRIDOR_BANDS) + 1]
+    cmap = ListedColormap(CORRIDOR_BANDS)
+    norm = BoundaryNorm(np.arange(len(CORRIDOR_BANDS) + 1) - 0.5, cmap.N)
+    lo, hi = np.nanpercentile(backdrop, [2, 98])
+    # zoom: the largest road polygon plus a margin
+    fid, idx = ctx.obs.features[road_layer]
+    j = int(np.argmax(np.bincount(fid)))
+    rr, cc = np.divmod(idx[fid == j], w)
+    margin = int(np.ceil((profile_m + 10) / abs(dx)))
+    zr0, zr1 = max(0, rr.min() - margin), min(h, rr.max() + margin + 1)
+    zc0, zc1 = max(0, cc.min() - margin), min(w, cc.max() + margin + 1)
+    side = max(zr1 - zr0, zc1 - zc0)  # square zoom
+    zr0, zc0 = max(0, (zr0 + zr1 - side) // 2), max(0, (zc0 + zc1 - side) // 2)
+    zr1, zc1 = min(h, zr0 + side), min(w, zc0 + side)
+
+    def extent(r0, r1, c0, c1):
+        return (x0 + c0 * dx, x0 + c1 * dx, y0 + r1 * dy, y0 + r0 * dy)
+
+    fig = plt.figure(figsize=(7.2, 4.15), layout="constrained")
+    gs = fig.add_gridspec(1, 2)
+    ax_a, ax_b = fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1])
+    polys = {ly.name: [[vector.to_grid_crs(r, ly.crs, ctx.epsg) for r in f] for f in ly.features] for ly in ctx.layers}
+    halo = [patheffects.withStroke(linewidth=2.2, foreground=sensitivity.SURFACE)]
+    for ax, (r0, r1, c0, c1), detail in ((ax_a, (0, h, 0, w), False), (ax_b, (zr0, zr1, zc0, zc1), True)):
+        ext = extent(r0, r1, c0, c1)
+        win = (slice(r0, r1), slice(c0, c1))
+        ax.imshow(backdrop[win], cmap="gray", vmin=lo, vmax=hi, extent=ext, alpha=0.45, interpolation="nearest",
+                  rasterized=True)
+        ax.imshow(np.ma.masked_where(~other[win], other[win]), cmap=ListedColormap([OTHER_CORRIDOR]), extent=ext,
+                  alpha=0.85, interpolation="nearest", rasterized=True)
+        if detail:  # zoom: distance bands
+            ax.imshow(np.ma.masked_invalid(bands[win]), cmap=cmap, norm=norm, extent=ext, interpolation="nearest",
+                      rasterized=True)
+        else:  # overview: one solid purple, so narrow corridors stay visible
+            ax.imshow(np.ma.masked_where(~flooded[win], flooded[win]), cmap=ListedColormap([CORRIDOR_BANDS[1]]),
+                      extent=ext, interpolation="nearest", rasterized=True)
+        lw = 1.0 if detail else 0.45
+        for part in (p for f in lines for p in f):  # centerlines
+            ax.plot(part[:, 0], part[:, 1], color="#111111", lw=lw * 0.8, zorder=4, solid_capstyle="round")
+        for name, color in ((road_layer, sensitivity.INK),) + tuple((n, "#008837") for n in polys if n != road_layer):
+            for rings in polys[name]:
+                for ring in rings:
+                    ring = np.vstack([ring, ring[:1]])
+                    ax.plot(ring[:, 0], ring[:, 1], color=color, lw=lw * 1.3, zorder=5, path_effects=halo)
+        ax.set_xlim(ext[0], ext[1])
+        ax.set_ylim(ext[2], ext[3])
+        ax.set_aspect("equal")
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.grid(False)
+        for spine in ax.spines.values():
+            spine.set_visible(True)
+            spine.set_color(sensitivity.INK)
+            spine.set_linewidth(0.6)
+        consensus._scale_bar(ax, ext)
+    za = extent(zr0, zr1, zc0, zc1)
+    ax_a.add_patch(Rectangle((za[0], za[2]), za[1] - za[0], za[3] - za[2], fill=False, ec=sensitivity.INK, lw=1.0,
+                             zorder=6))
+    # example pixels in the zoom, each joined to the centerline pixel it is measured to
+    zone = np.zeros_like(flooded)  # central part of the zoom, clear of the frame and the scale bar
+    q = (zr1 - zr0) // 5
+    zone[zr0 + q:zr1 - q, zc0 + q:zc1 - q] = True
+    used = []
+    for target in examples_m:
+        cand = np.argwhere(flooded & zone & (np.abs(dist - target) < 0.5))
+        if cand.size == 0:
+            continue
+        far = [np.min([np.hypot(*(c - u)) for u in used]) if used else 1e9 for c in cand]  # spread the examples out
+        r, c = cand[int(np.argmax(far))]
+        used.append(np.array([r, c]))
+        px, py = x0 + (c + 0.5) * dx, y0 + (r + 0.5) * dy
+        qx, qy = x0 + (ic[r, c] + 0.5) * dx, y0 + (ir[r, c] + 0.5) * dy
+        ax_b.plot([px, qx], [py, qy], color=sensitivity.INK, lw=0.9, zorder=7, path_effects=halo)
+        ax_b.plot(px, py, "o", ms=4.5, mfc="#FFD43B", mec=sensitivity.INK, mew=0.8, zorder=8)
+        ax_b.annotate(f"{dist[r, c]:.0f} m", (px, py), xytext=(5, 4), textcoords="offset points", fontsize=7,
+                      color=sensitivity.INK, fontweight="bold", zorder=9, path_effects=halo)
+    for ax, letter in ((ax_a, "a"), (ax_b, "b")):
+        ax.text(0.025, 0.975, letter, transform=ax.transAxes, ha="left", va="top", fontweight="bold", fontsize=10,
+                color=sensitivity.INK, bbox=dict(facecolor=sensitivity.SURFACE, edgecolor="none", pad=1.5))
+    sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+    cb = fig.colorbar(sm, ax=ax_b, orientation="horizontal", location="bottom", shrink=0.85, aspect=30, pad=0.02)
+    cb.set_ticks(range(len(CORRIDOR_BANDS)),
+                 labels=[f"{edges[i]:g}–{edges[i + 1]:g}" for i in range(len(CORRIDOR_BANDS))])
+    cb.set_label("Corridors of reported flooded roads: distance to nearest centerline (m)", color=sensitivity.INK)
+    cb.outline.set_visible(False)
+    cb.ax.tick_params(length=0, labelcolor=sensitivity.INK)
+    handles = [Patch(facecolor="none", edgecolor=sensitivity.INK, linewidth=1.2),
+               Patch(facecolor="none", edgecolor="#008837", linewidth=1.2),
+               Line2D([], [], color="#111111", lw=1.0),
+               Patch(facecolor=OTHER_CORRIDOR, edgecolor="none"),
+               Patch(facecolor=CORRIDOR_BANDS[1], edgecolor="none"),
+               Line2D([], [], ls="", marker="o", ms=5, mfc="#FFD43B", mec=sensitivity.INK)]
+    labels = ["Road Flooding Polygon", "Yard Flooding Polygon (Excluded)", "Road Centerline",
+              f"Corridors of Other Roads (0–{profile_m:g} m)",
+              f"Corridors of Reported Flooded Roads (0–{profile_m:g} m; Panel a)",
+              "Example Pixel → Nearest Centerline Point"]
+    fig.legend(handles, labels, loc="outside lower center", ncol=3, handlelength=1.6, columnspacing=1.8,
+               frameon=False)
+    return fig
+
+
+ESRI_EXPORT = "https://services.arcgisonline.com/arcgis/rest/services/World_Imagery/MapServer/export"
+ESRI_CREDIT = "Imagery: Esri, Vantor, Earthstar Geographics, and the GIS User Community"
+ROAD_POLY_COLOR = "#33BBEE"  # bright blue hatching: reported road flooding
+YARD_POLY_COLOR = "#008837"  # green dot hatching: reported yard flooding (excluded from the profiles)
+
+
+def esri_gray(extent, epsg, width_px, cache_dir):
+    """Esri World Imagery for a map extent, as greyscale (0-255), or None if it cannot be fetched.
+
+    The image is requested from Esri's export service directly in the grid CRS, so it lines up
+    with the analysis grid, and cached like the other downloads. Attribution: :data:`ESRI_CREDIT`.
+    """
+    import urllib.parse
+    import matplotlib.image as mpimg
+    left, right, bottom, top = extent
+    w = int(min(4096, width_px))
+    h = int(min(4096, round(w * (top - bottom) / (right - left))))
+    query = urllib.parse.urlencode(dict(bbox=f"{left:.2f},{bottom:.2f},{right:.2f},{top:.2f}", bboxSR=epsg,
+                                        imageSR=epsg, size=f"{w},{h}", format="jpg", f="image"))
+    try:
+        path = ancillary.fetch(f"{ESRI_EXPORT}?{query}", cache_dir, timeout=120, label="Esri World Imagery",
+                               suffix=".jpg")
+    except Exception as err:  # offline, blocked or service change: the caller falls back to the radar backdrop
+        LOG.warning("Esri World Imagery not available (%s); using the pre-flood radar image instead", err)
+        return None
+    if path is None or Path(path).read_bytes()[:2] != b"\xff\xd8":  # not a JPEG (e.g. an error document)
+        if path is not None:
+            Path(path).unlink()
+        LOG.warning("Esri World Imagery returned no image; using the pre-flood radar image instead")
+        return None
+    rgb = mpimg.imread(path)[..., :3].astype(np.float32)
+    return rgb @ np.array([0.299, 0.587, 0.114], np.float32)  # luminance
+
+
+def _hatched(ax, rings, color, hatch, lw, zorder):
+    """Draw polygon rings with a hatch pattern and an outline in one colour."""
+    from matplotlib.patches import Polygon
+    for ring in rings:
+        ax.add_patch(Polygon(ring, closed=True, fill=False, edgecolor=color, hatch=hatch, linewidth=lw,
+                             zorder=zorder))
+
+
+@sensitivity.publication
+def fig_cross_section_combined(ctx, road_layer, lines, dist, nearest_flooded, land, backdrop, rows, edge_m,
+                               pixel_area, profile_m, cache_dir, mode="linear", ndfi_key="ndfi", band_m=5.0,
+                               map_aspect=2.1):
+    """Publication figure: corridor map (a, with a context inset) above the three cross-section panels (b-d).
+
+    a: a flooded road (the largest road polygon) over greyscale Esri World Imagery, its corridor
+    shaded by distance to the nearest centerline, the other roads' corridors lightened, road
+    polygons in blue hatching, yard polygons in green dot hatching (excluded from the profiles)
+    and centerlines in white; the inset shows the evaluation area with the map extent.
+    b-d: impervious cover, unsmoothed NDFI and AUC against distance (see :func:`fig_cross_section`).
+    """
+    import matplotlib as mpl
+    import matplotlib.pyplot as plt
+    from matplotlib import patheffects
+    from matplotlib.colors import BoundaryNorm, ListedColormap
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch, Rectangle
+    x0, dx, _, y0, _, dy = ctx.obs.transform
+    h, w = dist.shape
+    flooded = land & nearest_flooded
+    other = land & ~nearest_flooded
+    bands = np.where(flooded, np.minimum(dist // band_m, len(CORRIDOR_BANDS) - 1), np.nan)
+    edges = np.arange(0, band_m * (len(CORRIDOR_BANDS) + 1), band_m)
+    cmap, norm = ListedColormap(CORRIDOR_BANDS), BoundaryNorm(np.arange(len(CORRIDOR_BANDS) + 1) - 0.5,
+                                                              len(CORRIDOR_BANDS))
+    # map window: the largest road polygon plus the corridor, widened to the map's aspect ratio
+    fid, idx = ctx.obs.features[road_layer]
+    j = int(np.argmax(np.bincount(fid)))
+    rr, cc = np.divmod(idx[fid == j], w)
+    m = int(np.ceil((profile_m + 12) / abs(dx)))
+    rc, cc_ = (rr.min() + rr.max()) / 2, (cc.min() + cc.max()) / 2
+    hh = max(rr.max() - rr.min() + 2 * m, (cc.max() - cc.min() + 2 * m) / map_aspect)
+    zr0, zr1 = int(max(0, rc - hh / 2)), int(min(h, rc + hh / 2))
+    zc0, zc1 = int(max(0, cc_ - hh * map_aspect / 2)), int(min(w, cc_ + hh * map_aspect / 2))
+    ext = lambda r0, r1, c0, c1: (x0 + c0 * dx, x0 + c1 * dx, y0 + r1 * dy, y0 + r0 * dy)  # noqa: E731
+    zext, aext = ext(zr0, zr1, zc0, zc1), ext(0, h, 0, w)
+    epsg = ctx.epsg
+    img_zoom = esri_gray(zext, epsg, 2400, cache_dir)
+    img_area = esri_gray(aext, epsg, 1400, cache_dir) if img_zoom is not None else None
+    polys = {ly.name: [[vector.to_grid_crs(r, ly.crs, epsg) for r in f] for f in ly.features] for ly in ctx.layers}
+    casing = [patheffects.withStroke(linewidth=2.6, foreground="#111111")]
+
+    halo = [patheffects.withStroke(linewidth=2.2, foreground="#111111")]  # outline for white text on imagery
+
+    fig = plt.figure(figsize=(7.2, 7.9), layout="constrained")
+    top, bottom = fig.subfigures(2, 1, height_ratios=[1.3, 1.0], hspace=0.02)
+    gs = top.add_gridspec(2, 2, height_ratios=[1.0, 0.13], width_ratios=[1.0, 1.25])
+    ax = top.add_subplot(gs[0, :])
+    ax.set_anchor("S")  # spare height of the equal-aspect map goes above it (cropped), not between it and the keys
+    key_ax, leg_ax = top.add_subplot(gs[1, 0]), top.add_subplot(gs[1, 1])
+    for a_ in (key_ax, leg_ax):
+        a_.set_axis_off()
+
+    def scale_bar(ax_, extent_, right=False):
+        """White scale bar with a dark casing in a lower corner; same style on both maps."""
+        width = extent_[1] - extent_[0]
+        length = min([10, 20, 25, 50, 100, 200, 250, 500, 1000], key=lambda v: abs(v - width / 6))
+        sx = extent_[1] - 0.04 * width - length if right else extent_[0] + 0.04 * width
+        sy = extent_[2] + 0.06 * (extent_[3] - extent_[2])
+        ax_.plot([sx, sx + length], [sy, sy], color="#FFFFFF", lw=2.4, solid_capstyle="butt", zorder=8,
+                 path_effects=casing)
+        ax_.annotate(f"{length:g} m" if length < 1000 else f"{length / 1000:g} km", (sx + length / 2, sy),
+                     xytext=(0, 3), textcoords="offset points", ha="center", va="bottom", fontsize=6.5,
+                     color="#FFFFFF", fontweight="bold", zorder=8, path_effects=halo)
+
+    def base(ax_, region, img, extent_):
+        """Backdrop (imagery or radar) and the corridor layers for one map."""
+        r0, r1, c0, c1 = region
+        win = (slice(r0, r1), slice(c0, c1))
+        if img is not None:
+            ax_.imshow(img, cmap="gray", vmin=0, vmax=255, extent=extent_, interpolation="bilinear", rasterized=True)
+        else:
+            lo, hi = np.nanpercentile(backdrop, [2, 98])
+            ax_.imshow(backdrop[win], cmap="gray", vmin=lo, vmax=hi, extent=extent_, interpolation="nearest",
+                       rasterized=True)
+        ax_.imshow(np.ma.masked_where(~other[win], other[win]), cmap=ListedColormap(["#FFFFFF"]), extent=extent_,
+                   alpha=0.45, interpolation="nearest", rasterized=True)
+        return win
+
+    # a: zoom
+    win = base(ax, (zr0, zr1, zc0, zc1), img_zoom, zext)
+    ax.imshow(np.ma.masked_invalid(bands[win]), cmap=cmap, norm=norm, extent=zext, alpha=0.8,
+              interpolation="nearest", rasterized=True)
+    with mpl.rc_context({"hatch.linewidth": 1.0}):
+        for rings in polys.get(road_layer, []):
+            _hatched(ax, rings, ROAD_POLY_COLOR, "////", 1.3, 5)
+        for name, feats in polys.items():
+            if name != road_layer:
+                for rings in feats:
+                    _hatched(ax, rings, YARD_POLY_COLOR, "...", 1.1, 5)
+    for part in (p for f in lines for p in f):
+        ax.plot(part[:, 0], part[:, 1], color="#FFFFFF", lw=1.3, zorder=6, solid_capstyle="round",
+                path_effects=casing)
+    ax.set_xlim(zext[0], zext[1])
+    ax.set_ylim(zext[2], zext[3])
+    # context inset: the evaluation area with the map extent
+    ins = ax.inset_axes([0.045, 0.40, 0.33, 0.585])
+    base(ins, (0, h, 0, w), img_area, aext)
+    ins.imshow(np.ma.masked_where(~flooded, flooded), cmap=ListedColormap([CORRIDOR_BANDS[1]]), extent=aext,
+               interpolation="nearest", rasterized=True)
+    for rings in polys.get(road_layer, []):
+        for ring in rings:
+            ins.fill(ring[:, 0], ring[:, 1], color=ROAD_POLY_COLOR, lw=0, zorder=5)
+    for name, feats in polys.items():
+        if name != road_layer:
+            for rings in feats:
+                for ring in rings:
+                    ins.fill(ring[:, 0], ring[:, 1], color=YARD_POLY_COLOR, lw=0, zorder=5)
+    for part in (p for f in lines for p in f):
+        ins.plot(part[:, 0], part[:, 1], color="#FFFFFF", lw=0.45, zorder=6)
+    ins.add_patch(Rectangle((zext[0], zext[2]), zext[1] - zext[0], zext[3] - zext[2], fill=False, ec="#FFD43B",
+                            lw=1.4, zorder=7))
+    ins.set_xlim(aext[0], aext[1])
+    ins.set_ylim(aext[2], aext[3])
+    for a_ in (ax, ins):
+        a_.set_aspect("equal")
+        a_.set_xticks([])
+        a_.set_yticks([])
+        a_.grid(False)
+        for spine in a_.spines.values():
+            spine.set_visible(True)
+            spine.set_color("#FFFFFF" if a_ is ins else sensitivity.INK)
+            spine.set_linewidth(1.2 if a_ is ins else 0.8)
+    scale_bar(ins, aext, right=True)  # lower right: the corridors run through the inset's lower left
+    scale_bar(ax, zext)
+    # keys under the map: distance bands (left) and symbols (right)
+    cax = key_ax.inset_axes([0.06, 0.48, 0.88, 0.3])
+    sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+    cb = top.colorbar(sm, cax=cax, orientation="horizontal")
+    cb.set_ticks(range(len(CORRIDOR_BANDS)), labels=[f"{edges[i]:g}–{edges[i + 1]:g}"
+                                                     for i in range(len(CORRIDOR_BANDS))])
+    cb.ax.tick_params(length=0, labelsize=6.5, labelcolor=sensitivity.INK, pad=2)
+    cb.outline.set_visible(False)
+    cax.set_title("Distance to Nearest Centerline (m)", fontsize=7, color=sensitivity.INK, pad=3)
+    with mpl.rc_context({"hatch.linewidth": 1.0}):
+        handles = [Patch(facecolor="none", edgecolor=ROAD_POLY_COLOR, hatch="////", linewidth=1.2),
+                   Patch(facecolor="none", edgecolor=YARD_POLY_COLOR, hatch="...", linewidth=1.1),
+                   Line2D([], [], color="#FFFFFF", lw=1.6, path_effects=casing),
+                   Patch(facecolor="#E6E6E6", edgecolor="#8A8A8A", linewidth=0.5)]
+        leg_ax.legend(handles, ["Road Flooding Polygon", "Yard Flooding Polygon (Excluded)", "Road Centerline",
+                                "Corridors of Other Roads"], loc="upper center", ncol=2, frameon=False, fontsize=7,
+                      handlelength=1.8, handleheight=1.1, columnspacing=1.2)
+    credit = ESRI_CREDIT if img_zoom is not None else "Background: pre-flood Capella backscatter"
+    ax.text(0.995, 0.008, credit, transform=ax.transAxes, ha="right", va="bottom", fontsize=5, color="#FFFFFF",
+            zorder=10, path_effects=[patheffects.withStroke(linewidth=1.6, foreground="#111111")])
+    ax.text(0.008, 0.985, "a", transform=ax.transAxes, ha="left", va="top", fontweight="bold", fontsize=10,
+            color="#FFFFFF", zorder=11, path_effects=[patheffects.withStroke(linewidth=2.4, foreground="#111111")])
+    # b-d: the cross-section panels
+    fig_cross_section(rows, edge_m, pixel_area, mode, ndfi_key, fig=bottom, letters=("b", "c", "d"))
     return fig
 
 
@@ -355,7 +715,6 @@ def run(overlap_dir, landcover, impervious, centerlines, out_dir=None, ranking="
     d_win, (ir, ic) = ndimage.distance_transform_edt(~rmask, sampling=pixel, return_indices=True)
     flooded_road = rmask & ctx.obs.masks[road_layer]  # centerline pixels inside reported road flooding
     nearest_flooded = flooded_road[ir, ic]
-    best = best_by_w[weights[0]]
     codes = codes_by_w[weights[0]][win]
     land = ctx.obs.area & (codes != ndfi.MASKED) & (codes != ndfi.PERMANENT_WATER) & (d_win <= profile_m)
     for nm in names:  # pixels of other observation layers (e.g. yards) are not part of the road profile
@@ -368,9 +727,13 @@ def run(overlap_dir, landcover, impervious, centerlines, out_dir=None, ranking="
     post = _db(ctx.sweep_dir / "min_after_normalized.tif", mode)[win]
     values = dict(impervious=np.where(s["impervious"][win] == NONE, np.nan, s["impervious"][win] == 1),
                   pre_db=pre, post_db=post, change_db=post - pre, flagged=(codes == ndfi.FLOOD).astype(float))
+    has_ndfi = (ctx.sweep_dir / "ndfi_raw.tif").exists()
+    if has_ndfi:  # the unsmoothed index the method thresholds (after smoothing); same ranking as the dB change
+        values["ndfi"] = raster.read_raster(ctx.sweep_dir / "ndfi_raw.tif").data[win].astype(np.float32)
     LOG.info("cross-section: %d flooded-road and %d control pixels within %g m of a centerline",
              int((land & nearest_flooded).sum()), int((land & ~nearest_flooded).sum()), profile_m)
-    rows = cross_section(d_win, nearest_flooded, land, values, profile_m, pixel)
+    rows = cross_section(d_win, nearest_flooded, land, values, profile_m, pixel,
+                         auc_on="ndfi" if has_ndfi else "change_db", direction=ctx.direction if has_ndfi else "low")
     ctrl = [r for r in rows if r["group"] == "control"]
     edge_m = next((r["distance_m"] for r in ctrl if r["impervious_pct"] < 50), float("nan"))
     fl = [r for r in rows if r["group"] == "flooded"]
@@ -379,8 +742,13 @@ def run(overlap_dir, landcover, impervious, centerlines, out_dir=None, ranking="
              "(< %.0f m) %.2f, highest %.2f at %.1f m", edge_m, edge_m,
              np.nanmean([r["auc_flooded_vs_control"] for r in fl if r["distance_m"] < edge_m]),
              peak["auc_flooded_vs_control"], peak["distance_m"])
-    label = f"best map at W = {weights[0]:g}: {diagnostics._label(best)}"
-    fig = fig_cross_section(rows, label, edge_m)
+    fig = fig_corridor_schematic(ctx, road_layer, lines, rmask, d_win, ir, ic, nearest_flooded, land, pre, profile_m)
+    written["fig12_schematic"] = sensitivity._save(fig, out_dir, "fig12_schematic", formats)
+    cache_dir = sweep_cfg.get("ancillary", {}).get("cache_dir") or "~/.cache/capella_flood"
+    fig = fig_cross_section_combined(ctx, road_layer, lines, d_win, nearest_flooded, land, pre, rows, edge_m,
+                                     pixel_area, profile_m, cache_dir, mode, "ndfi" if has_ndfi else "change_db")
+    written["fig12_combined"] = sensitivity._save(fig, out_dir, "fig12_combined", formats, dpi=600)
+    fig = fig_cross_section(rows, edge_m, pixel_area, mode, "ndfi" if has_ndfi else "change_db")
     written["fig12_road_cross_section"] = sensitivity._save(fig, out_dir, "fig12_road_cross_section", formats)
     sensitivity._write_table(out_dir / "fig12_road_cross_section.csv", rows)
     for k, v in written.items():

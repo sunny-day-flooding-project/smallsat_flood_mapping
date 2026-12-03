@@ -251,18 +251,36 @@ def _style():
     })
 
 
+PUB_RC = {  # publication figures (7, 12 and the schematic): black axes, ticks, labels and text
+    "axes.edgecolor": INK, "axes.labelcolor": INK, "xtick.color": INK, "ytick.color": INK,
+    "xtick.labelcolor": INK, "ytick.labelcolor": INK, "text.color": INK, "axes.titlecolor": INK,
+}
+
+
+def publication(fn):
+    """Decorator: build the figure with :data:`PUB_RC` on top of :func:`_style` (other figures keep their look)."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        import matplotlib as mpl
+        with mpl.rc_context(PUB_RC):
+            return fn(*args, **kwargs)
+    return wrapper
+
+
 def _ramp():
     """Sequential blue colormap (light = low, dark = high)."""
     from matplotlib.colors import LinearSegmentedColormap
     return LinearSegmentedColormap.from_list("blue_ramp", BLUE_RAMP).with_extremes(bad=EMPTY)
 
 
-def _save(fig, out_dir, name, formats):
-    """Write a figure in every requested format; returns the paths."""
+def _save(fig, out_dir, name, formats, dpi=300):
+    """Write a figure in every requested format (raster parts at ``dpi``); returns the paths."""
     paths = []
     for fmt in formats:
         path = Path(out_dir) / f"{name}.{fmt}"
-        fig.savefig(path, dpi=300, bbox_inches="tight")
+        fig.savefig(path, dpi=dpi, bbox_inches="tight")
         paths.append(str(path))
     import matplotlib.pyplot as plt
     plt.close(fig)

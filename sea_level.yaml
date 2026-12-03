@@ -3,10 +3,10 @@ pre_flood:                      # one or two non-flooded reference scans
   - data/CAPELLA_C15_SP_GEO_HH_20251229154422_20251229154449.tif
 post_flood:                     # the flood scan
   - data/CAPELLA_C17_SP_GEO_HH_20250912181840_20250912181848.tif
-output_dir: results/sept2025_decNoFlood
+output_dir: results/sept2025_decNoFlood_0.5mRes
 input_scale: auto               # auto | capella_dn | amplitude | intensity | db
 scale_factors: {}               # e.g. {CAPELLA_post.tif: 0.000123} if metadata is missing
-resolution_m: 1.0               # analysis grid; averaging to coarser pixels reduces speckle
+resolution_m: 0.5               # analysis grid; averaging to coarser pixels reduces speckle
 
 ndfi:
   mode: linear                  # db_abs = GEE code; linear = Cian et al. (2018) form

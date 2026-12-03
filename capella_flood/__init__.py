@@ -20,6 +20,8 @@ consensus  Agreement map of the top-ranked maps, ensemble scores, per-feature de
 diagnostics  Separability, detection limit, ranking stability and example maps (figures 7-10)
            (``python -m capella_flood.diagnostics results/event1/overlap``)
 landcover  Land cover of unreported flooding; radar cross-section of roads (figures 11-12)
+compare_runs  Overlay the results of 2-3 finished runs (e.g. grid resolutions)
+evaluation_area  Rankings under different evaluation areas (bbox buffers, whole scene)
 """
 
 __version__ = "0.3.0"  # package version

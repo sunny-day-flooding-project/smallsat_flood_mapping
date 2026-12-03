@@ -71,7 +71,8 @@ def test_end_to_end(sweep, tmp_path):  # noqa: F811
     cl = write_lines(tmp_path / "centerlines.shp", [line], wkt=UTM18_WKT)
     out = landcover.run(sweep, tmp_path / "lc.tif", tmp_path / "imperv.tif", cl,
                         weights=(1.0, 3.0), formats=("png",))
-    assert {"fig11_unreported_flood_landcover", "fig12_road_cross_section", "landcover_categories"} <= set(out)
+    assert {"fig11_unreported_flood_landcover", "fig12_road_cross_section", "fig12_schematic", "fig12_combined",
+            "landcover_categories"} <= set(out)
     cat = raster.read_raster(out["landcover_categories"][0]).data
     assert cat[25, 50] == 1 and cat[35, 50] == 2 and cat[150, 50] == 4 and cat[150, 150] == 8
     prof = list(csv.DictReader(open(sweep / "figures" / "fig12_road_cross_section.csv")))
